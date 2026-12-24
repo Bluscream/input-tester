@@ -6,6 +6,7 @@
 
 pub mod color;
 pub mod combo;
+pub mod device;
 pub mod keys;
 pub mod layout;
 pub mod session;
