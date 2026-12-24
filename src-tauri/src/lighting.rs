@@ -1,12 +1,12 @@
 //! `OpenRGB` worker: owns the SDK connection and applies colour updates in order.
 
 use anyhow::{Context, Result, anyhow, bail};
-use keytest_core::Rgb;
+use input_tester_core::Rgb;
 use openrgb2::{Color, Controller, ControllerModeKind, DeviceType, OpenRgbClient};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-const CLIENT_NAME: &str = "rgb-keytest";
+const CLIENT_NAME: &str = "input-tester";
 /// Highest SDK protocol `openrgb2` 0.4 speaks; it negotiates down to the server's version.
 /// (The crate's own constant is not exported.)
 const PROTOCOL_VERSION: u32 = 6;

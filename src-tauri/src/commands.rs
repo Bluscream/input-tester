@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use keytest_core::Settings;
+use input_tester_core::Settings;
 use tauri::State;
 
 use crate::state::{App, Snapshot};

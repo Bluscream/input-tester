@@ -11,7 +11,7 @@ use std::{
 };
 
 use gilrs::{Axis, Button, EventType, Gamepad, Gilrs, MappingSource, ev::Code};
-use keytest_core::device::{
+use input_tester_core::device::{
     ControlEvent, DeviceId, DeviceInfo, DeviceKind, GAMEPAD_AXES, GAMEPAD_BUTTONS,
 };
 

@@ -1,4 +1,4 @@
-//! Platform-independent logic for the RGB keyboard tester.
+//! Platform-independent logic for Input Tester.
 //!
 //! Keys are identified by their W3C `KeyboardEvent.code` name ([`KeyCode`]), which names a
 //! physical position independent of the active keyboard layout. Every OS backend translates

@@ -1,4 +1,4 @@
-//! RGB keyboard tester: Tauri shell around `keytest-core`, `keytest-input` and `OpenRGB`.
+//! Input Tester: Tauri shell around `input-tester-core`, `input-tester-capture` and `OpenRGB`.
 
 // No console window in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -10,10 +10,31 @@ mod state;
 
 use std::{path::Path, sync::Arc};
 
-use keytest_core::Settings;
+use input_tester_core::Settings;
 use tauri::{Manager, RunEvent};
 
 use crate::state::App;
+
+/// The config folder name used before the rename to Input Tester.
+const OLD_CONFIG_DIR: &str = "app.rgbkeytest.tester";
+
+/// Copies settings from the pre-rename config folder once, if there are none yet.
+fn migrate_settings(dir: &Path, path: &Path) {
+    let Some(old) = dir
+        .parent()
+        .map(|p| p.join(OLD_CONFIG_DIR).join("settings.json"))
+    else {
+        return;
+    };
+    if path.exists() || !old.exists() {
+        return;
+    }
+    let copied = std::fs::create_dir_all(dir).and_then(|()| std::fs::copy(&old, path));
+    match copied {
+        Ok(_) => tracing::info!(from = %old.display(), "migrated settings from the old name"),
+        Err(e) => tracing::warn!("migrating settings from {} failed: {e}", old.display()),
+    }
+}
 
 fn load_settings(path: &Path) -> Settings {
     match std::fs::read_to_string(path) {
@@ -41,8 +62,10 @@ fn main() -> anyhow::Result<()> {
 
     let app = tauri::Builder::default()
         .setup(|app| {
-            let path = app.path().app_config_dir()?.join("settings.json");
+            let dir = app.path().app_config_dir()?;
+            let path = dir.join("settings.json");
             tracing::info!(settings = %path.display(), "starting");
+            migrate_settings(&dir, &path);
             let settings = load_settings(&path);
             app.manage(App::new(app.handle().clone(), path, settings));
             Ok(())

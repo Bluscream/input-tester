@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "RGB Key Test",
+  "productName": "Input Tester",
   "version": "0.1.0",
-  "identifier": "app.rgbkeytest.tester",
+  "identifier": "io.github.bluscream.input-tester",
   "build": {
     "frontendDist": "../ui/www",
     "beforeDevCommand": "npm run build",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "RGB Key Test",
+        "title": "Input Tester",
         "width": 1320,
         "height": 860,
         "minWidth": 640,

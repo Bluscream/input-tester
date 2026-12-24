@@ -1,4 +1,4 @@
-// UI for the RGB keyboard tester. Renders the backend's `snapshot` events; never holds state
+// UI for Input Tester. Renders the backend's `snapshot` events; never holds state
 // of its own beyond the last snapshot.
 
 type Rgb = string; // "#rrggbb"

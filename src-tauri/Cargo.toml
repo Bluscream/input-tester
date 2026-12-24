@@ -1,6 +1,7 @@
 [package]
-name = "rgb-keytest"
-description = "Keyboard tester that mirrors and drives per-key RGB lighting through OpenRGB."
+name = "input-tester"
+description = "Tests every plugged-in input device (keyboards, mice, gamepads, wheels, joysticks), with per-key RGB feedback through OpenRGB."
+repository = "https://github.com/Bluscream/input-tester"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,8 +10,8 @@ license.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-keytest-core = { path = "../crates/keytest-core" }
-keytest-input = { path = "../crates/keytest-input" }
+input-tester-core = { path = "../crates/input-tester-core" }
+input-tester-capture = { path = "../crates/input-tester-capture" }
 anyhow = "1"
 openrgb2 = "0.4.1"
 serde = { version = "1", features = ["derive"] }

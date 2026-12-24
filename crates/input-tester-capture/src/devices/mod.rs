@@ -13,7 +13,7 @@ mod raw_input;
 
 use std::sync::mpsc::Sender;
 
-use keytest_core::device::{ControlEvent, DeviceId, DeviceInfo};
+use input_tester_core::device::{ControlEvent, DeviceId, DeviceInfo};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DeviceEvent {

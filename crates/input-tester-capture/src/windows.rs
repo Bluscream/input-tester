@@ -116,7 +116,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let down = info.flags & LLKHF_UP == 0;
         let extended = info.flags & LLKHF_EXTENDED != 0;
-        let key = keytest_core::keys::from_windows(info.vkCode, info.scanCode, extended);
+        let key = input_tester_core::keys::from_windows(info.vkCode, info.scanCode, extended);
         let swallow = SHARED.on_key(key.map(|k| k.code), down);
         // Windows tracks key state from what reaches it: a release must follow a press that
         // got through, or the key stays "down" after the test (e.g. the Enter that started it).

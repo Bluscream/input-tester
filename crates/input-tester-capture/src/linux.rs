@@ -252,7 +252,7 @@ impl DeviceTask {
                     };
                     let before = SHARED.blocking();
                     if kind.keyboard && event.event_type() == EventType::KEY {
-                        let key = keytest_core::keys::from_evdev(event.code());
+                        let key = input_tester_core::keys::from_evdev(event.code());
                         // value: 0 = release, 1 = press, 2 = auto-repeat.
                         SHARED.on_key(key.map(|k| k.code), event.value() != 0);
                     } else {

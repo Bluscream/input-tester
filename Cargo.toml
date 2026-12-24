@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/keytest-core", "crates/keytest-input", "src-tauri"]
+members = ["crates/input-tester-core", "crates/input-tester-capture", "src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,5 +15,5 @@ expect_used = "warn"
 
 [workspace.lints.rust]
 # `deny`, not `forbid`: the OS input hooks need FFI, allowed only inside each backend's
-# single FFI module (see crates/keytest-input).
+# single FFI module (see crates/input-tester-capture).
 unsafe_code = "deny"

@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use keytest_core::device::{DeviceId, DeviceInfo, DeviceKind, DeviceState};
-use keytest_input::devices::DeviceEvent;
+use input_tester_capture::devices::DeviceEvent;
+use input_tester_core::device::{DeviceId, DeviceInfo, DeviceKind, DeviceState};
 use serde::Serialize;
 
 /// Key presses come from the keyboard hook, which cannot tell keyboards apart while blocking;

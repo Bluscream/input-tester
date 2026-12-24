@@ -1,12 +1,12 @@
 [package]
-name = "keytest-input"
-description = "System-wide keyboard/mouse capture and blocking for the RGB keyboard tester."
+name = "input-tester-capture"
+description = "System-wide input capture and blocking, plus device discovery (keyboards, mice, gamepads, wheels, joysticks) for Input Tester."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-keytest-core = { path = "../keytest-core" }
+input-tester-core = { path = "../input-tester-core" }
 thiserror = "2"
 tracing = "0.1"
 

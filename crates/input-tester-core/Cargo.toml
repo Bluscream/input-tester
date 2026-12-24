@@ -1,6 +1,6 @@
 [package]
-name = "keytest-core"
-description = "Physical key table, layouts, test session and settings for the RGB keyboard tester."
+name = "input-tester-core"
+description = "Key table, layouts, device model, test sessions and settings for Input Tester."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

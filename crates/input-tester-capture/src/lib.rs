@@ -24,7 +24,7 @@ use std::{
 
 pub mod devices;
 
-use keytest_core::{
+use input_tester_core::{
     KeyCode,
     combo::{ComboDetector, ExitCombos},
 };
@@ -219,7 +219,7 @@ impl InputHook {
     pub fn arm(&self, blocking: Blocking, failsafe: Duration) {
         // Hard limit regardless of what the caller asks for: input is never held longer.
         let failsafe = failsafe.min(Duration::from_secs(u64::from(
-            keytest_core::settings::MAX_FAILSAFE_SECONDS,
+            input_tester_core::settings::MAX_FAILSAFE_SECONDS,
         )));
         SHARED
             .detector

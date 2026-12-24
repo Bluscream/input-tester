@@ -1492,6 +1492,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "input-tester"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "input-tester-capture",
+ "input-tester-core",
+ "openrgb2",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "input-tester-capture"
+version = "0.1.0"
+dependencies = [
+ "evdev",
+ "futures-util",
+ "gilrs",
+ "inotify",
+ "input-tester-core",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "input-tester-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1611,29 +1651,6 @@ checksum = "0fbe853b403ae61a04233030ae8a79d94975281ed9770a1f9e246732b534b28d"
 dependencies = [
  "bitflags",
  "serde",
-]
-
-[[package]]
-name = "keytest-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "keytest-input"
-version = "0.1.0"
-dependencies = [
- "evdev",
- "futures-util",
- "gilrs",
- "inotify",
- "keytest-core",
- "thiserror 2.0.24",
- "tokio",
- "tracing",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2480,23 +2497,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
 dependencies = [
  "bytemuck",
-]
-
-[[package]]
-name = "rgb-keytest"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "keytest-core",
- "keytest-input",
- "openrgb2",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

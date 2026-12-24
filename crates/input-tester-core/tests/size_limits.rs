@@ -26,8 +26,8 @@ fn no_source_file_exceeds_limits() -> std::io::Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
     for dir in [
-        "crates/keytest-core/src",
-        "crates/keytest-input/src",
+        "crates/input-tester-core/src",
+        "crates/input-tester-capture/src",
         "src-tauri/src",
         "ui/src",
         "ui/www",

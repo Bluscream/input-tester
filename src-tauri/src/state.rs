@@ -12,13 +12,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use keytest_core::{
+use input_tester_capture::{Blocking, InputEvent, InputHook};
+use input_tester_core::{
     KeyCode, LedMapping, Rgb, Session, Settings,
     combo::{ComboDetector, ExitCombos},
     keys,
     settings::{Capture, ExitAction},
 };
-use keytest_input::{Blocking, InputEvent, InputHook};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc::UnboundedSender;
@@ -27,8 +27,8 @@ use crate::{
     devices::{DeviceView, Devices},
     lighting::{self, Command, DeviceStatus, Report},
 };
-use keytest_core::device::{DeviceId, DeviceKind};
-use keytest_input::devices::{DeviceEvent, DeviceMonitor};
+use input_tester_capture::devices::{DeviceEvent, DeviceMonitor};
+use input_tester_core::device::{DeviceId, DeviceKind};
 
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Frame interval while keys fade (~30 fps; also caps the `OpenRGB` update rate).
@@ -96,7 +96,7 @@ pub struct Snapshot {
     device: DeviceStatus,
     input_backend: &'static str,
     input_error: Option<String>,
-    layout: keytest_core::Layout,
+    layout: input_tester_core::Layout,
     keys: Vec<KeyView>,
     unmapped: Vec<String>,
     done: usize,

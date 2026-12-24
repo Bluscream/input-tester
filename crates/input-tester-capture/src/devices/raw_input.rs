@@ -11,7 +11,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use keytest_core::device::{ControlEvent, DeviceId, DeviceInfo, DeviceKind, MOUSE_BUTTONS};
+use input_tester_core::device::{ControlEvent, DeviceId, DeviceInfo, DeviceKind, MOUSE_BUTTONS};
 use windows_sys::{
     Win32::{
         Devices::HumanInterfaceDevice::HidD_GetProductString,
