@@ -3,8 +3,12 @@
 
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc},
-    time::Duration,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -22,6 +26,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::lighting::{self, Command, DeviceStatus, Report};
 
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Frame interval while keys fade (~30 fps; also caps the `OpenRGB` update rate).
+const FADE_FRAME: Duration = Duration::from_millis(33);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -51,6 +57,10 @@ pub struct App {
     lighting: UnboundedSender<Command>,
     handle: AppHandle,
     settings_path: PathBuf,
+    /// Weak self-reference, for tasks spawned from `&self` methods.
+    me: Weak<Self>,
+    /// A fade animation task is running.
+    animating: AtomicBool,
 }
 
 #[derive(Clone, Serialize)]
@@ -84,8 +94,8 @@ pub struct Snapshot {
 
 impl App {
     pub fn new(handle: AppHandle, settings_path: PathBuf, settings: Settings) -> Arc<Self> {
-        let app = Arc::new_cyclic(|weak: &Weak<Self>| {
-            let weak = weak.clone();
+        let app = Arc::new_cyclic(|me: &Weak<Self>| {
+            let weak = me.clone();
             let lighting = lighting::spawn(move |report| {
                 if let Some(app) = weak.upgrade() {
                     app.on_report(report);
@@ -108,6 +118,8 @@ impl App {
                 lighting,
                 handle,
                 settings_path,
+                me: me.clone(),
+                animating: AtomicBool::new(false),
             }
         });
         {
@@ -197,6 +209,7 @@ impl App {
     }
 
     fn on_input(&self, event: InputEvent) {
+        tracing::debug!(?event, "input");
         match event {
             InputEvent::Key { code, down } => self.on_key(code, down),
             InputEvent::Failsafe => {
@@ -221,13 +234,17 @@ impl App {
     fn on_key(&self, code: KeyCode, down: bool) {
         {
             let mut inner = self.lock();
-            if !inner.session.on_key(code, down) {
+            let now = Instant::now();
+            if !inner.session.on_key(code, down, now) {
                 return;
             }
             if inner.phase == Phase::Testing && inner.device_connected() {
                 self.send(Command::Apply(
-                    inner.session.led_colors(&inner.settings.lighting),
+                    inner.session.led_colors(&inner.settings.lighting, now),
                 ));
+            }
+            if !down && inner.session.is_fading(&inner.settings.lighting, now) {
+                self.animate();
             }
             // Every key worked: free the machine; the result stays on screen until "End test".
             if inner.phase == Phase::Testing
@@ -238,6 +255,40 @@ impl App {
             }
         }
         self.emit();
+    }
+
+    /// Pushes fade frames to the device and UI until no key is fading. One task at a time.
+    fn animate(&self) {
+        if self.animating.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = self.me.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(FADE_FRAME).await;
+                let Some(app) = weak.upgrade() else { return };
+                let fading = app.fade_frame();
+                app.emit();
+                if !fading {
+                    app.animating.store(false, Ordering::SeqCst);
+                    // A key released between the check and the store would get no frames.
+                    if !app.fade_frame() || app.animating.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Sends one fade frame to the device; returns whether keys are still fading.
+    fn fade_frame(&self) -> bool {
+        let inner = self.lock();
+        let now = Instant::now();
+        let lighting = &inner.settings.lighting;
+        if inner.phase == Phase::Testing && inner.device_connected() {
+            self.send(Command::Apply(inner.session.led_colors(lighting, now)));
+        }
+        inner.session.is_fading(lighting, now)
     }
 
     /// Key event from the window itself (used when no OS hook is active).
@@ -285,7 +336,9 @@ impl App {
             }
             if inner.device_connected() {
                 self.send(Command::Begin);
-                self.send(Command::Apply(inner.session.led_colors(&s.lighting)));
+                self.send(Command::Apply(
+                    inner.session.led_colors(&s.lighting, Instant::now()),
+                ));
             }
             self.set_window_mode(&s, true);
             // The backend enforces the failsafe on input events; this timer also ends the test
@@ -332,7 +385,9 @@ impl App {
         inner.session.reset();
         if inner.phase == Phase::Testing && inner.device_connected() {
             self.send(Command::Apply(
-                inner.session.led_colors(&inner.settings.lighting),
+                inner
+                    .session
+                    .led_colors(&inner.settings.lighting, Instant::now()),
             ));
         }
         drop(inner);
@@ -406,6 +461,7 @@ impl App {
 
     pub fn snapshot(&self) -> Snapshot {
         let inner = self.lock();
+        let now = Instant::now();
         let s = &inner.session;
         let lighting = &inner.settings.lighting;
         let live = inner.phase == Phase::Setup && !inner.live_colors.is_empty();
@@ -421,7 +477,7 @@ impl App {
                 testable: k.testable,
                 color: match k.led.and_then(|i| inner.live_colors.get(i)) {
                     Some(c) if live => *c,
-                    _ => s.key_color(k.code, lighting),
+                    _ => s.key_color(k.code, lighting, now),
                 },
                 held: s.held().contains(&k.code),
                 tested: s.tested().contains(&k.code),

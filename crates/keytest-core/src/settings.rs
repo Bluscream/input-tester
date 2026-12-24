@@ -38,8 +38,12 @@ pub struct InputSettings {
     pub failsafe_seconds: u32,
 }
 
-/// Allowed failsafe timeout, in seconds.
-pub const FAILSAFE_RANGE: std::ops::RangeInclusive<u32> = 30..=3600;
+/// Allowed failsafe timeout, in seconds. The upper bound is a hard limit: a test can never
+/// hold input for longer than 10 minutes (the input backend enforces it too).
+pub const FAILSAFE_RANGE: std::ops::RangeInclusive<u32> = 30..=MAX_FAILSAFE_SECONDS;
+
+/// The longest any test may block input, in seconds.
+pub const MAX_FAILSAFE_SECONDS: u32 = 600;
 
 impl Default for InputSettings {
     fn default() -> Self {
@@ -129,9 +133,29 @@ pub struct LightingSettings {
     pub tested: Light,
     /// Keys currently held down.
     pub held: Light,
+    /// Every LED that is not a key, and where faded keys end up.
+    pub background: Light,
+    /// What a tested key shows once released.
+    pub release: ReleaseMode,
+    /// Fade length in milliseconds, clamped to [`FADE_MS_RANGE`].
+    pub fade_ms: u32,
     /// Put the previous mode and colours back when the test ends.
     pub restore_on_exit: bool,
 }
+
+/// What a tested key shows after it is released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReleaseMode {
+    /// Keep the "tested" colour.
+    #[default]
+    Stay,
+    /// Fade from the "held" colour to the background over `fade_ms`.
+    Fade,
+}
+
+/// Allowed fade length, in milliseconds.
+pub const FADE_MS_RANGE: std::ops::RangeInclusive<u32> = 50..=10_000;
 
 impl Default for LightingSettings {
     fn default() -> Self {
@@ -152,6 +176,12 @@ impl Default for LightingSettings {
                 color: Rgb::GREEN,
                 brightness: 40.0,
             },
+            background: Light {
+                color: Rgb::WHITE,
+                brightness: 1.0,
+            },
+            release: ReleaseMode::Stay,
+            fade_ms: 500,
             restore_on_exit: true,
         }
     }
@@ -162,7 +192,10 @@ impl Settings {
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         let l = &mut self.lighting;
-        for light in [&mut l.idle, &mut l.tested, &mut l.held] {
+        l.fade_ms = l
+            .fade_ms
+            .clamp(*FADE_MS_RANGE.start(), *FADE_MS_RANGE.end());
+        for light in [&mut l.idle, &mut l.tested, &mut l.held, &mut l.background] {
             light.brightness = if light.brightness.is_finite() {
                 light.brightness.clamp(0.0, 100.0)
             } else {
@@ -269,5 +302,13 @@ mod tests {
         let s = s.sanitized();
         assert_eq!(s.lighting.port, 6742);
         assert_eq!(s.input.failsafe_seconds, 30);
+    }
+
+    #[test]
+    fn failsafe_is_capped_at_ten_minutes() {
+        let mut s = Settings::default();
+        s.input.failsafe_seconds = 86_400;
+        assert_eq!(s.sanitized().input.failsafe_seconds, MAX_FAILSAFE_SECONDS);
+        assert_eq!(MAX_FAILSAFE_SECONDS, 600);
     }
 }

@@ -31,6 +31,24 @@ impl Rgb {
         Self::new(scale(self.r), scale(self.g), scale(self.b))
     }
 
+    /// Blends from `self` (`t` = 0) to `other` (`t` = 1); `t` is clamped.
+    #[must_use]
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        // The blend of two u8 values with t in 0..=1 stays within 0..=255.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+        Self::new(
+            mix(self.r, other.r),
+            mix(self.g, other.g),
+            mix(self.b, other.b),
+        )
+    }
+
     /// Parses `#rrggbb` (the `#` is optional).
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
@@ -71,6 +89,17 @@ mod tests {
         assert_eq!(Rgb::WHITE.scaled(1.0), Rgb::new(3, 3, 3));
         assert_eq!(Rgb::GREEN.scaled(10.0), Rgb::new(0, 26, 0));
         assert_eq!(Rgb::GREEN.scaled(250.0), Rgb::GREEN);
+    }
+
+    #[test]
+    fn lerp_endpoints_and_midpoint() {
+        let a = Rgb::new(0, 100, 200);
+        let b = Rgb::new(100, 0, 0);
+        assert_eq!(a.lerp(b, 0.0), a);
+        assert_eq!(a.lerp(b, 1.0), b);
+        assert_eq!(a.lerp(b, 0.5), Rgb::new(50, 50, 100));
+        assert_eq!(a.lerp(b, 7.0), b);
+        assert_eq!(a.lerp(b, f32::NAN), b);
     }
 
     #[test]

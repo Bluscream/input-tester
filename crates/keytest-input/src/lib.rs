@@ -215,6 +215,10 @@ impl InputHook {
     /// Starts a test: exit combos become live and `blocking` applies until [`Self::disarm`],
     /// an exit combo, or `failsafe` elapses.
     pub fn arm(&self, blocking: Blocking, failsafe: Duration) {
+        // Hard limit regardless of what the caller asks for: input is never held longer.
+        let failsafe = failsafe.min(Duration::from_secs(u64::from(
+            keytest_core::settings::MAX_FAILSAFE_SECONDS,
+        )));
         SHARED
             .detector
             .lock()

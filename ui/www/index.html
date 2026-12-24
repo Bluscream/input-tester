@@ -46,7 +46,7 @@
             <label><input type="checkbox" name="input.blockKeyboard" /> Block keyboard during test</label>
             <label><input type="checkbox" name="input.blockMouse" /> Block mouse during test</label>
             <label title="Blocking is always released after this long, even if no exit key works.">Failsafe release after
-              <input type="number" name="input.failsafeSeconds" min="30" max="3600" step="30" /> s</label>
+              <input type="number" name="input.failsafeSeconds" min="30" max="600" step="30" /> s (max 600)</label>
             <label>Layout
               <select name="layout">
                 <option value="auto">Auto-detect</option>
@@ -86,6 +86,14 @@
             <div class="light"><span>Untested</span><input type="color" name="lighting.idle.color" /><input type="number" name="lighting.idle.brightness" min="0" max="100" step="0.5" />%</div>
             <div class="light"><span>Tested</span><input type="color" name="lighting.tested.color" /><input type="number" name="lighting.tested.brightness" min="0" max="100" step="0.5" />%</div>
             <div class="light"><span>Held</span><input type="color" name="lighting.held.color" /><input type="number" name="lighting.held.brightness" min="0" max="100" step="0.5" />%</div>
+            <div class="light"><span>Background</span><input type="color" name="lighting.background.color" /><input type="number" name="lighting.background.brightness" min="0" max="100" step="0.5" />%</div>
+            <label>After release
+              <select name="lighting.release">
+                <option value="stay">Stay on tested colour</option>
+                <option value="fade">Fade to background</option>
+              </select>
+            </label>
+            <label>Fade time <input type="number" name="lighting.fadeMs" min="50" max="10000" step="50" /> ms</label>
           </fieldset>
           <div class="form-actions">
             <span id="save-msg" role="status"></span>
