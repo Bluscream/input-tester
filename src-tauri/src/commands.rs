@@ -78,6 +78,11 @@ pub fn reload(app: AppState<'_>) {
 }
 
 #[tauri::command]
+pub fn toggle_game(app: AppState<'_>) {
+    app.toggle_game();
+}
+
+#[tauri::command]
 pub fn quit(app: AppState<'_>) {
     app.quit();
 }

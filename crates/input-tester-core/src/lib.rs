@@ -9,6 +9,7 @@ pub mod combo;
 pub mod device;
 pub mod keys;
 pub mod layout;
+pub mod minesweeper;
 pub mod session;
 pub mod settings;
 

@@ -8,7 +8,7 @@
   </head>
   <body data-phase="setup">
     <header class="bar">
-      <h1>Input Tester</h1>
+      <h1 id="app-title">Input Tester</h1>
       <div class="status" id="status"></div>
       <div class="actions setup-only">
         <button id="open-settings" type="button" title="Settings">⚙ Settings</button>
@@ -38,6 +38,7 @@
         </aside>
         <section class="board-wrap">
           <div class="progress"><span id="device-title"></span><span id="progress"></span><span id="complete" hidden>All tested</span></div>
+          <p id="game-status" class="game-status" hidden></p>
           <div id="keyboard-view">
             <div id="board" class="board" aria-label="Keyboard"></div>
             <p class="legend">

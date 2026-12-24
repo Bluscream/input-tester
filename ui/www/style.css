@@ -191,6 +191,22 @@ body[data-phase="testing"] .workspace { grid-template-columns: 1fr; }
 .visual .mark { fill: var(--held); }
 .visual .grid { stroke: var(--line); stroke-dasharray: 4 4; }
 .visual.joystick .thumb { fill: var(--held); }
+/* minesweeper easter egg */
+#app-title { cursor: pointer; user-select: none; }
+.game-status {
+  margin: 0 0 10px; padding: 8px 12px; border-radius: 8px; font-weight: 600; text-align: center;
+  background: linear-gradient(90deg, #1e3a8a, #6d28d9); color: #fff;
+}
+.game-status[data-state="won"] {
+  background: linear-gradient(90deg, #ef4444, #f59e0b, #22c55e, #3b82f6, #a855f7);
+  background-size: 300% 100%; animation: rainbow 2s linear infinite;
+}
+.game-status[data-state="lost"] { background: linear-gradient(90deg, #7f1d1d, #dc2626); animation: shake 0.4s; }
+@keyframes rainbow { to { background-position: 300% 0; } }
+@keyframes shake { 25% { transform: translateX(-6px); } 50% { transform: translateX(6px); } 75% { transform: translateX(-3px); } }
+.board.game .key span { font-size: clamp(10px, 1.6cqw, 22px); text-shadow: 0 0 4px #000, 0 0 2px #000; }
+.board.game .key::after { transition: opacity 60ms, background-color 60ms; }
+body.playing-game .legend, body.playing-game #unmapped { display: none; }
 /* "All combined" */
 .combined { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; }
 .combined-card { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg); }

@@ -90,6 +90,7 @@ fn main() -> anyhow::Result<()> {
             commands::skip_device,
             commands::reset_all,
             commands::reload,
+            commands::toggle_game,
             commands::quit
         ])
         .build(tauri::generate_context!())?;

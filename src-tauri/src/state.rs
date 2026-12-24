@@ -30,10 +30,15 @@ use crate::{
 };
 use input_tester_capture::devices::{DeviceEvent, DeviceMonitor};
 use input_tester_core::device::{DeviceId, DeviceKind};
+use input_tester_core::minesweeper::{GameState, GameView, Minesweeper};
 
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Frame interval while keys fade (~30 fps; also caps the `OpenRGB` update rate).
 const FADE_FRAME: Duration = Duration::from_millis(33);
+/// Mines in the keyboard Minesweeper (48 cells).
+const GAME_MINES: usize = 8;
+/// LED colour of keys outside the minefield while the game is on.
+const GAME_OFF: Rgb = Rgb::new(2, 2, 4);
 /// How long a fully tested device stays on screen before the run moves to the next one.
 const ADVANCE_DELAY: Duration = Duration::from_millis(900);
 /// How long device input is batched before the UI is updated (~60 fps).
@@ -65,6 +70,8 @@ struct Inner {
     show_hidden: bool,
     /// The current (or last finished) guided run over all devices.
     run: Option<Run>,
+    /// The Minesweeper easter egg, while it is being played (setup screen only).
+    game: Option<Minesweeper>,
 }
 
 pub struct App {
@@ -91,6 +98,8 @@ struct KeyView {
     color: Rgb,
     held: bool,
     tested: bool,
+    /// What the Minesweeper game shows on this key (number, flag, mine), while it runs.
+    game_label: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -113,6 +122,7 @@ pub struct Snapshot {
     hidden_count: usize,
     show_hidden: bool,
     run: Option<RunView>,
+    game: Option<GameView>,
 }
 
 impl App {
@@ -140,6 +150,7 @@ impl App {
                     monitor: None,
                     show_hidden: false,
                     run: None,
+                    game: None,
                     settings,
                 }),
                 lighting,
@@ -280,10 +291,77 @@ impl App {
 
     /// Sends the current colours to the keyboard (the app drives it while open).
     fn push_lighting(&self, inner: &Inner, now: Instant) {
-        if inner.device_connected() {
-            let colors = inner.session.led_colors(&Self::lighting(inner), now);
-            self.send(Command::Apply(colors));
+        if !inner.device_connected() {
+            return;
         }
+        let mut colors = inner.session.led_colors(&Self::lighting(inner), now);
+        if let Some(game) = &inner.game {
+            // The game owns every key LED: the minefield in its colours, the rest dark.
+            for key in &inner.session.mapping().keys {
+                if let Some(slot) = key.led.and_then(|i| colors.get_mut(i)) {
+                    *slot = game.color(key.code, now).unwrap_or(GAME_OFF);
+                }
+            }
+        }
+        self.send(Command::Apply(colors));
+    }
+
+    /// Starts Minesweeper on the keyboard, or ends it (the title's easter egg).
+    pub fn toggle_game(&self) {
+        {
+            let mut inner = self.lock();
+            if inner.phase == Phase::Testing {
+                return;
+            }
+            inner.game = match inner.game {
+                Some(_) => None,
+                None => Some(Self::new_game(&inner)),
+            };
+            tracing::info!(on = inner.game.is_some(), "minesweeper");
+            self.push_lighting(&inner, Instant::now());
+        }
+        self.animate();
+        self.emit();
+    }
+
+    fn new_game(inner: &Inner) -> Minesweeper {
+        // Seconds-and-nanos of the clock are a fine seed for an easter egg.
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_secs() ^ u64::from(d.subsec_nanos()));
+        Minesweeper::new(&inner.session.mapping().keys, GAME_MINES, seed)
+    }
+
+    /// Feeds a key press to the game. Returns `true` if the game took it.
+    fn game_key(inner: &mut Inner, code: KeyCode, down: bool) -> bool {
+        let Some(state) = inner.game.as_ref().map(Minesweeper::state) else {
+            return false;
+        };
+        if !down {
+            return false;
+        }
+        let now = Instant::now();
+        let shift = inner
+            .session
+            .held()
+            .iter()
+            .any(|k| k.0 == "ShiftLeft" || k.0 == "ShiftRight");
+        match code.0 {
+            "Escape" => inner.game = None,
+            "Enter" | "F2" if state != GameState::Playing => {
+                inner.game = Some(Self::new_game(inner));
+            }
+            _ => {
+                if let Some(game) = inner.game.as_mut() {
+                    if shift {
+                        game.toggle_flag(code);
+                    } else {
+                        game.reveal(code, now);
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Makes `id` the device under test with fresh progress.
@@ -437,11 +515,15 @@ impl App {
         {
             let mut inner = self.lock();
             let now = Instant::now();
-            if !inner.session.on_key(code, down, now) {
+            let changed = inner.session.on_key(code, down, now);
+            // The game sees the press after the session, so Shift is already known as held.
+            let played =
+                changed && inner.phase == Phase::Setup && Self::game_key(&mut inner, code, down);
+            if !changed {
                 return;
             }
             self.push_lighting(&inner, now);
-            if !down && inner.session.is_fading(&Self::lighting(&inner), now) {
+            if played || (!down && inner.session.is_fading(&Self::lighting(&inner), now)) {
                 self.animate();
             }
             let keyboard = inner.devices.selected().info.kind == DeviceKind::Keyboard;
@@ -481,6 +563,7 @@ impl App {
         let now = Instant::now();
         self.push_lighting(&inner, now);
         inner.session.is_fading(&Self::lighting(&inner), now)
+            || inner.game.as_ref().is_some_and(|g| g.is_animating(now))
     }
 
     /// Key event from the window itself (used when no OS hook is active).
@@ -525,6 +608,7 @@ impl App {
                 return;
             }
             inner.phase = Phase::Testing;
+            inner.game = None; // a test needs the keyboard back
             inner.test_id += 1;
             // A run goes through every listed device in order, starting with the first.
             let run = Run::new(inner.devices.run_queue());
@@ -759,7 +843,12 @@ impl App {
                 rect: k.rect,
                 led: k.led,
                 testable: k.testable,
-                color: s.key_color(k.code, &lighting, now),
+                color: match &inner.game {
+                    // Keys outside the minefield go dark while the game is on.
+                    Some(g) => g.color(k.code, now).unwrap_or(GAME_OFF),
+                    None => s.key_color(k.code, &lighting, now),
+                },
+                game_label: inner.game.as_ref().and_then(|g| g.label(k.code, now)),
                 held: s.held().contains(&k.code),
                 tested: s.tested().contains(&k.code),
             })
@@ -789,6 +878,7 @@ impl App {
             hidden_count: inner.devices.hidden_count(),
             show_hidden: inner.show_hidden,
             run: inner.run.as_ref().map(Run::view),
+            game: inner.game.as_ref().map(|g| g.view(now)),
         }
     }
 

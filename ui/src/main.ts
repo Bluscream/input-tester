@@ -14,7 +14,11 @@ interface KeyView {
   color: Rgb;
   held: boolean;
   tested: boolean;
+  /** What Minesweeper shows on the key, while the easter egg runs. */
+  gameLabel: string | null;
 }
+
+interface GameView { state: "playing" | "won" | "lost"; minesLeft: number; seconds: number }
 
 type DeviceStatus =
   | { state: "disabled" }
@@ -48,6 +52,7 @@ interface Snapshot {
   hiddenCount: number;
   showHidden: boolean;
   run: RunView | null;
+  game: GameView | null;
   phase: "setup" | "testing";
   settings: Record<string, unknown>;
   device: DeviceStatus;
@@ -137,21 +142,25 @@ function buildBoard(keys: KeyView[]): void {
   }
 }
 
-function renderBoard(keys: KeyView[]): void {
+function renderBoard(keys: KeyView[], game: boolean): void {
   const signature = keys.map((k) => `${k.code}:${k.rect.join(",")}`).join("|");
   if (signature !== layoutKey) {
     buildBoard(keys);
     layoutKey = signature;
   }
+  board.classList.toggle("game", game);
   for (const k of keys) {
     const node = keyNodes.get(k.code);
     if (!node) continue;
     const { fill, level } = visible(k.color);
     node.style.setProperty("--fill", fill);
-    node.style.setProperty("--level", String(0.25 + level * 0.75));
-    node.classList.toggle("held", k.held);
-    node.classList.toggle("tested", k.tested);
+    // In the game the real colour is the point (numbers, flags, mines): no opacity floor.
+    node.style.setProperty("--level", String(game ? Math.max(level, 0.12) : 0.25 + level * 0.75));
+    node.classList.toggle("held", k.held && !game);
+    node.classList.toggle("tested", k.tested && !game);
     node.classList.toggle("untestable", !k.testable);
+    const label = node.querySelector("span");
+    if (label) label.textContent = game ? (k.gameLabel ?? "") : legend(k.name);
   }
 }
 
@@ -384,6 +393,24 @@ function renderCombined(s: Snapshot): void {
   el("combined-grid").replaceChildren(...cards);
 }
 
+// ---- minesweeper easter egg ----
+
+function renderGame(g: GameView | null): void {
+  const status = el("game-status");
+  status.hidden = g === null;
+  document.body.classList.toggle("playing-game", g !== null);
+  if (!g) return;
+  const face = g.state === "won" ? "😎 You win!" : g.state === "lost" ? "💥 Boom!" : "💣 Minesweeper";
+  const end = g.state === "playing" ? "" : "   ·   Enter: new game";
+  status.textContent =
+    `${face}   ·   mines left ${g.minesLeft}   ·   ${g.seconds}s   ·   key: reveal   ·   Shift+key: flag${end}   ·   Esc: quit`;
+  status.dataset["state"] = g.state;
+}
+
+el("app-title").addEventListener("click", () => {
+  if (current?.phase === "setup") invoke("toggle_game").catch(console.error);
+});
+
 // ---- guided run ----
 
 function renderRun(s: Snapshot, selected: DeviceView | undefined): void {
@@ -501,9 +528,12 @@ function render(s: Snapshot): void {
   const icon = isCombined ? "▦" : selected ? KIND_ICON[selected.info.kind] : "";
   el("device-title").textContent = selected ? `${icon} ${selected.info.name}` : "";
   el("progress").textContent = `${s.done} / ${s.total} ${isKeyboard ? "keys" : isCombined ? "inputs" : "controls"} tested`;
-  el("keyboard-view").hidden = !isKeyboard;
-  el("device-view").hidden = isKeyboard || isCombined;
-  el("combined-view").hidden = !isCombined;
+  // The minesweeper easter egg takes over the keyboard view, whatever is selected.
+  const game = s.game !== null;
+  el("keyboard-view").hidden = !isKeyboard && !game;
+  el("device-view").hidden = isKeyboard || isCombined || game;
+  el("combined-view").hidden = !isCombined || game;
+  renderGame(s.game);
   renderDeviceList(s);
   renderRun(s, selected);
   if (isCombined) renderCombined(s);
@@ -513,7 +543,7 @@ function render(s: Snapshot): void {
   unmapped.hidden = s.unmapped.length === 0;
   unmapped.textContent = `Device LEDs not on the layout: ${s.unmapped.join(", ")}`;
   if (!formDirty) fillForm(s.settings);
-  renderBoard(s.keys);
+  renderBoard(s.keys, game);
 }
 
 // ---- key capture fallback (only used when no OS hook is active) ----
