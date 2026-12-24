@@ -174,10 +174,29 @@ impl Minesweeper {
         self.rng
     }
 
-    /// Places the mines away from the first pressed key and its neighbours (a fair start).
+    /// Places the mines away from the first pressed key and its neighbours (a fair start),
+    /// re-rolling any layout where that first press alone would open every safe key (an
+    /// instant win). If the generous safe zone keeps doing that (tiny fields), only the
+    /// pressed key itself is kept safe.
     fn place_mines(&mut self, first: usize) {
-        let mut safe = self.neighbours[first].clone();
-        safe.push(first);
+        const TRIES: usize = 64;
+        let mut zone = self.neighbours[first].clone();
+        zone.push(first);
+        for attempt in 0..TRIES * 2 {
+            let safe: &[usize] = if attempt < TRIES { &zone } else { &[first] };
+            self.lay_mines(safe);
+            if !self.first_reveal_wins(first) {
+                break;
+            }
+        }
+        self.placed = true;
+    }
+
+    /// One random layout with no mine on `safe`, plus the adjacency counts.
+    fn lay_mines(&mut self, safe: &[usize]) {
+        for c in &mut self.cells {
+            c.mine = false;
+        }
         let mut candidates: Vec<usize> = (0..self.cells.len())
             .filter(|i| !safe.contains(i))
             .collect();
@@ -195,7 +214,22 @@ impl Minesweeper {
                 .count();
             self.cells[i].adjacent = u8::try_from(n).unwrap_or(u8::MAX);
         }
-        self.placed = true;
+    }
+
+    /// Whether revealing `first` on a fresh board would flood-fill every safe cell.
+    fn first_reveal_wins(&self, first: usize) -> bool {
+        let mut open = vec![false; self.cells.len()];
+        let mut stack = vec![first];
+        while let Some(i) = stack.pop() {
+            if open[i] || self.cells[i].mine {
+                continue;
+            }
+            open[i] = true;
+            if self.cells[i].adjacent == 0 {
+                stack.extend(self.neighbours[i].iter().copied());
+            }
+        }
+        self.cells.iter().zip(&open).all(|(c, &o)| c.mine || o)
     }
 
     /// Reveals the key's cell (flood-filling empty areas). Returns `true` if anything changed.
@@ -575,6 +609,31 @@ mod tests {
                 g.cells.iter().filter(|c| c.revealed_at.is_some()).count() > 1,
                 "seed {seed}"
             );
+        }
+    }
+
+    #[test]
+    fn the_first_press_never_wins_on_either_field() {
+        let map = LedMapping::resolve(&koorui_mk104(), Layout::Auto);
+        for seed in 1..2000 {
+            for (field, start) in [
+                (Field::Main, "KeyG"),
+                (Field::Numpad, "Numpad5"),
+                (Field::Numpad, "Numpad0"),
+            ] {
+                let mut g = Minesweeper::new(&map.keys, field, seed);
+                assert!(g.reveal(KeyCode(start), Instant::now()));
+                assert_eq!(
+                    g.state(),
+                    GameState::Playing,
+                    "{field:?} {start} seed {seed}"
+                );
+                assert_eq!(
+                    g.cells.iter().filter(|c| c.mine).count(),
+                    g.mines,
+                    "seed {seed}"
+                );
+            }
         }
     }
 
