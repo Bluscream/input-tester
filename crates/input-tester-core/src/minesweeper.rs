@@ -322,9 +322,14 @@ impl Minesweeper {
         )
     }
 
-    /// The colour of a key at `now` (`None` for keys outside the field).
+    /// The colour of a key at `now` (`None` for keys outside the field), always at full
+    /// brightness (brightest channel 255); opened empty keys are off.
     #[must_use]
     pub fn color(&self, code: KeyCode, now: Instant) -> Option<Rgb> {
+        self.raw_color(code, now).map(full_brightness)
+    }
+
+    fn raw_color(&self, code: KeyCode, now: Instant) -> Option<Rgb> {
         let i = self.index(code)?;
         let c = &self.cells[i];
         if let Some(end) = self.ended_at {
@@ -481,6 +486,16 @@ fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
 }
 
 /// Classic Minesweeper number colours (bright, for LEDs); 0 is a soft white.
+/// Scales `c` so its brightest channel is 255 (black stays black).
+fn full_brightness(c: Rgb) -> Rgb {
+    let max = c.r.max(c.g).max(c.b);
+    if max == 0 {
+        return c;
+    }
+    let scale = |v: u8| u8::try_from(u16::from(v) * 255 / u16::from(max)).unwrap_or(u8::MAX);
+    Rgb::new(scale(c.r), scale(c.g), scale(c.b))
+}
+
 /// An unopened key.
 const HIDDEN: Rgb = Rgb::WHITE;
 
@@ -651,6 +666,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_lit_key_is_at_full_brightness() {
+        let map = LedMapping::resolve(&koorui_mk104(), Layout::Auto);
+        let codes: Vec<KeyCode> = map.keys.iter().map(|k| k.code).collect();
+        let start = Instant::now();
+        for seed in 1..40 {
+            let mut g = Game::new(&map.keys, seed);
+            for (n, &code) in codes.iter().enumerate().take(30) {
+                let now = start + Duration::from_millis(137 * n as u64);
+                g.press(code, n % 5 == 0, now);
+                for &c in &codes {
+                    if let Some(rgb) = g.color(c, now + Duration::from_millis(50)) {
+                        let max = rgb.r.max(rgb.g).max(rgb.b);
+                        assert!(max == 0 || max == 255, "{c:?} {rgb:?} seed {seed}");
+                    }
+                }
+            }
+        }
+        assert_eq!(full_brightness(Rgb::new(0, 105, 30)), Rgb::new(0, 255, 72));
     }
 
     #[test]
