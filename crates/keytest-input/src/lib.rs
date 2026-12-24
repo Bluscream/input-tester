@@ -22,6 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod devices;
+
 use keytest_core::{
     KeyCode,
     combo::{ComboDetector, ExitCombos},
