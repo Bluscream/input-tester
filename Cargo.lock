@@ -523,6 +523,7 @@ dependencies = [
 [[package]]
 name = "dep-install"
 version = "0.1.0"
+source = "git+https://github.com/Bluscream/dep-install?rev=a8bb3d8#a8bb3d89632bb3a229a920dca3d09f301c4b9d47"
 dependencies = [
  "which",
 ]
@@ -1525,6 +1526,7 @@ name = "input-tester"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "dep-install",
  "input-tester-capture",
  "input-tester-core",
  "openrgb2",

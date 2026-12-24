@@ -7,6 +7,7 @@ use std::sync::Arc;
 use input_tester_core::Settings;
 use tauri::State;
 
+use crate::openrgb_setup;
 use crate::state::{App, Snapshot};
 
 type AppState<'a> = State<'a, Arc<App>>;
@@ -80,6 +81,48 @@ pub fn reload(app: AppState<'_>) {
 #[tauri::command]
 pub fn toggle_game(app: AppState<'_>) {
     app.toggle_game();
+}
+
+/// Runs blocking work off the main thread.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("{e}"))
+}
+
+#[tauri::command]
+pub async fn openrgb_setup() -> Result<openrgb_setup::SetupView, String> {
+    blocking(openrgb_setup::view).await
+}
+
+/// Installs with option `index`, then starts `OpenRGB` and reconnects.
+#[tauri::command]
+pub async fn openrgb_install(app: AppState<'_>, index: usize) -> Result<String, String> {
+    let message = blocking(move || openrgb_setup::install(index)).await??;
+    if !message.contains("Reboot") {
+        start_and_reconnect(app.inner().clone()).await?;
+    }
+    Ok(message)
+}
+
+#[tauri::command]
+pub async fn openrgb_start(app: AppState<'_>) -> Result<(), String> {
+    start_and_reconnect(app.inner().clone()).await
+}
+
+async fn start_and_reconnect(app: Arc<App>) -> Result<(), String> {
+    let addr = app
+        .openrgb_addr()
+        .ok_or("the OpenRGB host in Settings does not resolve")?;
+    blocking(move || openrgb_setup::start(addr)).await??;
+    app.reconnect();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn openrgb_download() -> Result<(), String> {
+    let url = openrgb_setup::OPENRGB.url.ok_or("no download page")?;
+    dep_install::open_url(url).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

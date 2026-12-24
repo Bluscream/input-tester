@@ -6,6 +6,7 @@
 mod commands;
 mod devices;
 mod lighting;
+mod openrgb_setup;
 mod run;
 mod state;
 
@@ -91,6 +92,10 @@ fn main() -> anyhow::Result<()> {
             commands::reset_all,
             commands::reload,
             commands::toggle_game,
+            commands::openrgb_setup,
+            commands::openrgb_install,
+            commands::openrgb_start,
+            commands::openrgb_download,
             commands::quit
         ])
         .build(tauri::generate_context!())?;

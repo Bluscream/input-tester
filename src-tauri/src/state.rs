@@ -780,6 +780,19 @@ impl App {
         self.connect_lighting(&self.lock().settings);
     }
 
+    /// The configured `OpenRGB` SDK server address.
+    pub fn openrgb_addr(&self) -> Option<std::net::SocketAddr> {
+        use std::net::ToSocketAddrs;
+        let (host, port) = {
+            let inner = self.lock();
+            (
+                inner.settings.lighting.host.clone(),
+                inner.settings.lighting.port,
+            )
+        };
+        (host.as_str(), port).to_socket_addrs().ok()?.next()
+    }
+
     fn write_settings(&self, settings: &Settings) -> Result<()> {
         let json = serde_json::to_string_pretty(settings).context("serializing settings")?;
         if let Some(dir) = self.settings_path.parent() {

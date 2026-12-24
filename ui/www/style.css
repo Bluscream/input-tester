@@ -202,6 +202,11 @@ body[data-phase="testing"] .devices { display: none; }
 .board.game .key span { font-size: clamp(10px, 1.6cqw, 22px); text-shadow: 0 0 4px #000, 0 0 2px #000; }
 .board.game .key::after { transition: opacity 60ms, background-color 60ms; }
 body.playing-game .legend, body.playing-game #unmapped { display: none; }
+/* OpenRGB missing / not running */
+.setup-banner { background: var(--panel); border: 1px solid #b45309; border-radius: 10px; padding: 10px 16px; margin-bottom: 16px; }
+.setup-banner p { margin: 0 0 8px; }
+.banner-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.banner-actions .cmd { display: block; font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; }
 /* Device cards: every device's full layout, one grid, at least one column. */
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 520px), 1fr)); gap: 16px; align-items: start; min-width: 0; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; cursor: pointer; scroll-margin: 12px; transition: border-color 150ms, box-shadow 150ms; }

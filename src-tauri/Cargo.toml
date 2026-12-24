@@ -13,6 +13,7 @@ tauri-build = { version = "2", features = [] }
 input-tester-core = { path = "../crates/input-tester-core" }
 input-tester-capture = { path = "../crates/input-tester-capture" }
 anyhow = "1"
+dep-install = { git = "https://github.com/Bluscream/dep-install", rev = "a8bb3d8" }
 openrgb2 = "0.4.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -389,6 +389,86 @@ function renderCards(s: Snapshot): void {
   el("overall").textContent = `${done}/${total}`;
 }
 
+// ---- OpenRGB missing / not running ----
+
+interface SetupView {
+  installed: boolean;
+  plans: { manager: string; command: string; needsReboot: boolean }[];
+  url: string | null;
+}
+
+/** The error the banner was built for; a new error rebuilds it, Cancel hides it until then. */
+let setupFor: string | null = null;
+let setupBusy = false;
+
+function banner(text: string, buttons: HTMLButtonElement[]): void {
+  el("orgb-setup").hidden = false;
+  el("orgb-text").textContent = text;
+  el("orgb-actions").replaceChildren(...buttons);
+}
+
+function action(label: string, onClick: () => void, cmd = "", primary = false): HTMLButtonElement {
+  const b = make("button", primary ? "primary" : "", label);
+  b.type = "button";
+  if (cmd) b.append(make("span", "cmd", cmd));
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+function hideSetup(): void {
+  el("orgb-setup").hidden = true;
+}
+
+/** Runs a long backend step with the buttons replaced by a progress line. */
+function busy(text: string, step: Promise<string | null>): void {
+  setupBusy = true;
+  banner(text, []);
+  step
+    .then((msg) => {
+      setupBusy = false;
+      setupFor = "done";
+      if (msg) banner(msg, [action("OK", hideSetup)]);
+      else hideSetup();
+    })
+    .catch((e: unknown) => {
+      setupBusy = false;
+      banner(`Failed: ${String(e)}`, [action("Back", () => { setupFor = null; if (current) renderSetup(current); }), action("Close", hideSetup)]);
+    });
+}
+
+function showSetup(v: SetupView): void {
+  const cancel = action("Cancel", hideSetup);
+  const download = v.url ? [action("Download page", () => { invoke("openrgb_download").catch(console.error); })] : [];
+  if (v.installed) {
+    banner("OpenRGB is installed but not reachable. Start it with its SDK server?", [
+      action("Start OpenRGB", () => busy("Starting OpenRGB…", invoke<null>("openrgb_start")), "", true),
+      cancel,
+    ]);
+    return;
+  }
+  const installs = v.plans.map((p, i) =>
+    action(`Install with ${p.manager}${p.needsReboot ? " (needs reboot)" : ""}`, () => {
+      busy(`Installing OpenRGB with ${p.manager}… a permission prompt may appear.`, invoke<string>("openrgb_install", { index: i }));
+    }, p.command, i === 0));
+  banner(
+    installs.length ? "OpenRGB is not installed. Per-key lighting needs it." : "OpenRGB is not installed, and no supported package manager was found.",
+    [...installs, ...download, cancel],
+  );
+}
+
+/** Offers to install or start OpenRGB when the connection fails. */
+function renderSetup(s: Snapshot): void {
+  if (setupBusy) return;
+  if (s.device.state !== "error") {
+    if (s.device.state === "connected") hideSetup();
+    setupFor = null;
+    return;
+  }
+  if (setupFor === s.device.message || setupFor === "done") return;
+  setupFor = s.device.message;
+  invoke<SetupView>("openrgb_setup").then(showSetup).catch(console.error);
+}
+
 // ---- minesweeper easter egg ----
 
 function renderGame(g: GameView | null): void {
@@ -523,6 +603,7 @@ function render(s: Snapshot): void {
   el("hint").textContent = hintText(s);
   const selected = s.devices.find((d) => d.info.id === s.selected);
   renderGame(s.game);
+  renderSetup(s);
   renderDeviceList(s);
   renderCards(s);
   renderRun(s, selected);
