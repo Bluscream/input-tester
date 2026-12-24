@@ -1,0 +1,15 @@
+[package]
+name = "keytest-core"
+description = "Physical key table, layouts, test session and settings for the RGB keyboard tester."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

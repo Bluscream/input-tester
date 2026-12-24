@@ -1,0 +1,22 @@
+[package]
+name = "keytest-input"
+description = "System-wide keyboard/mouse capture and blocking for the RGB keyboard tester."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+keytest-core = { path = "../keytest-core" }
+thiserror = "2"
+tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

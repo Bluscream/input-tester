@@ -1,0 +1,52 @@
+//! Tauri commands invoked by the UI.
+// Tauri extracts `State` and deserialized arguments by value; command signatures cannot borrow.
+#![allow(clippy::needless_pass_by_value)]
+
+use std::sync::Arc;
+
+use keytest_core::Settings;
+use tauri::State;
+
+use crate::state::{App, Snapshot};
+
+type AppState<'a> = State<'a, Arc<App>>;
+
+#[tauri::command]
+pub fn snapshot(app: AppState<'_>) -> Snapshot {
+    app.snapshot()
+}
+
+#[tauri::command]
+pub fn save_settings(app: AppState<'_>, settings: Settings) -> Result<(), String> {
+    app.save_settings(settings).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub fn start_test(app: AppState<'_>) {
+    app.start_test();
+}
+
+#[tauri::command]
+pub fn stop_test(app: AppState<'_>) {
+    app.stop_test();
+}
+
+#[tauri::command]
+pub fn reset_test(app: AppState<'_>) {
+    app.reset_test();
+}
+
+#[tauri::command]
+pub fn reconnect(app: AppState<'_>) {
+    app.reconnect();
+}
+
+#[tauri::command]
+pub fn web_key(app: AppState<'_>, code: String, down: bool) {
+    app.web_key(&code, down);
+}
+
+#[tauri::command]
+pub fn quit(app: AppState<'_>) {
+    app.quit();
+}

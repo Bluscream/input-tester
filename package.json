@@ -1,0 +1,15 @@
+{
+  "name": "rgb-keytest",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p ui",
+    "check": "tsc -p ui --noEmit",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "typescript": "^5"
+  }
+}

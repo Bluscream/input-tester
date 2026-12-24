@@ -1,0 +1,238 @@
+// UI for the RGB keyboard tester. Renders the backend's `snapshot` events; never holds state
+// of its own beyond the last snapshot.
+
+type Rgb = string; // "#rrggbb"
+
+interface KeyView {
+  code: string;
+  name: string;
+  rect: [number, number, number, number];
+  led: number | null;
+  testable: boolean;
+  color: Rgb;
+  held: boolean;
+  tested: boolean;
+}
+
+type DeviceStatus =
+  | { state: "disabled" }
+  | { state: "connecting" }
+  | { state: "connected"; name: string; leds: number }
+  | { state: "error"; message: string };
+
+interface Snapshot {
+  phase: "setup" | "testing";
+  settings: Record<string, unknown>;
+  device: DeviceStatus;
+  inputBackend: string;
+  inputError: string | null;
+  layout: string;
+  keys: KeyView[];
+  unmapped: string[];
+  done: number;
+  total: number;
+  complete: boolean;
+}
+
+interface TauriGlobal {
+  core: { invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> };
+  event: { listen<T>(name: string, cb: (e: { payload: T }) => void): Promise<() => void> };
+}
+
+const tauri = (window as unknown as { __TAURI__: TauriGlobal }).__TAURI__;
+const invoke = tauri.core.invoke;
+
+function el<T extends HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`missing #${id}`);
+  return node as T;
+}
+
+const board = el<HTMLDivElement>("board");
+const form = el<HTMLFormElement>("settings");
+let current: Snapshot | null = null;
+let formDirty = false;
+
+// ---- keyboard rendering ----
+
+/** Short on-screen legend from an OpenRGB LED name ("Key: Number Pad 7" → "7"). */
+function legend(name: string): string {
+  const n = name.replace(/^Key: /, "");
+  const map: Record<string, string> = {
+    "Left Arrow": "←", "Right Arrow": "→", "Up Arrow": "↑", "Down Arrow": "↓",
+    "Left Windows": "Win", "Right Windows": "Win", "Right Fn": "Fn", "Caps Lock": "Caps",
+    "Left Shift": "Shift", "Right Shift": "Shift", "Left Control": "Ctrl", "Right Control": "Ctrl",
+    "Left Alt": "Alt", "Right Alt": "AltGr", "Print Screen": "PrtSc", "Scroll Lock": "ScrLk",
+    "Pause/Break": "Pause", "Num Lock": "Num", "Page Up": "PgUp", "Page Down": "PgDn",
+    "Backspace": "⌫", "Enter (ISO)": "Enter", "Dead Acute": "´", "Escape": "Esc",
+    "Insert": "Ins", "Delete": "Del", "\\ (ISO)": "<", "\\ (ANSI)": "\\",
+  };
+  return map[n] ?? n.replace(/^Number Pad /, "");
+}
+
+/** Splits an LED colour into a full-scale hue and a 0–1 brightness level. */
+function visible(color: Rgb): { fill: string; level: number } {
+  const v = [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16));
+  const max = Math.max(...v);
+  if (max === 0) return { fill: "rgb(0,0,0)", level: 0 };
+  const [r, g, b] = v.map((c) => Math.round((c / max) * 255));
+  return { fill: `rgb(${r},${g},${b})`, level: max / 255 };
+}
+
+const keyNodes = new Map<string, HTMLDivElement>();
+let layoutKey = "";
+
+function buildBoard(keys: KeyView[]): void {
+  board.replaceChildren();
+  keyNodes.clear();
+  const width = Math.max(...keys.map((k) => k.rect[0] + k.rect[2]));
+  const height = Math.max(...keys.map((k) => k.rect[1] + k.rect[3]));
+  board.style.setProperty("--cols", String(width));
+  board.style.aspectRatio = `${width} / ${height}`;
+  for (const k of keys) {
+    const node = document.createElement("div");
+    node.className = "key";
+    const [x, y, w, h] = k.rect;
+    node.style.left = `${(x / width) * 100}%`;
+    node.style.top = `${(y / height) * 100}%`;
+    node.style.width = `${(w / width) * 100}%`;
+    node.style.height = `${(h / height) * 100}%`;
+    node.title = `${k.name} (${k.code})${k.led === null ? "" : ` · LED ${k.led}`}`;
+    const label = document.createElement("span");
+    label.textContent = legend(k.name);
+    node.append(label);
+    board.append(node);
+    keyNodes.set(k.code, node);
+  }
+}
+
+function renderBoard(keys: KeyView[]): void {
+  const signature = keys.map((k) => `${k.code}:${k.rect.join(",")}`).join("|");
+  if (signature !== layoutKey) {
+    buildBoard(keys);
+    layoutKey = signature;
+  }
+  for (const k of keys) {
+    const node = keyNodes.get(k.code);
+    if (!node) continue;
+    const { fill, level } = visible(k.color);
+    node.style.setProperty("--fill", fill);
+    node.style.setProperty("--level", String(0.25 + level * 0.75));
+    node.classList.toggle("held", k.held);
+    node.classList.toggle("tested", k.tested);
+    node.classList.toggle("untestable", !k.testable);
+  }
+}
+
+// ---- status ----
+
+function statusText(s: Snapshot): string {
+  const d = s.device;
+  const device =
+    d.state === "connected" ? `OpenRGB: ${d.name} (${d.leds} LEDs)`
+    : d.state === "connecting" ? "OpenRGB: connecting…"
+    : d.state === "error" ? `OpenRGB error: ${d.message}`
+    : "OpenRGB: off";
+  const input = s.inputBackend === "webview"
+    ? `Input: this window only${s.inputError ? ` (${s.inputError})` : ""}`
+    : `Input: ${s.inputBackend}`;
+  return `${device} · ${input} · Layout: ${s.layout}`;
+}
+
+function hintText(s: Snapshot): string {
+  const exit: string[] = [];
+  const e = s.settings["exit"] as { ctrlQ: boolean; altF4: boolean };
+  if (e.ctrlQ) exit.push("Ctrl + Q");
+  if (e.altF4) exit.push("Alt + F4");
+  return `Press every key.${exit.length ? `   Exit: ${exit.join(" or ")}` : ""}`;
+}
+
+// ---- settings form (field names are dotted paths into the settings object) ----
+
+function getPath(obj: Record<string, unknown>, path: string): unknown {
+  return path.split(".").reduce<unknown>(
+    (o, k) => (o && typeof o === "object" ? (o as Record<string, unknown>)[k] : undefined), obj);
+}
+
+function setPath(obj: Record<string, unknown>, path: string, value: unknown): void {
+  const parts = path.split(".");
+  const last = parts.pop();
+  if (last === undefined) return;
+  let o = obj;
+  for (const p of parts) {
+    const next = o[p];
+    if (!next || typeof next !== "object") o[p] = {};
+    o = o[p] as Record<string, unknown>;
+  }
+  o[last] = value;
+}
+
+function fields(): (HTMLInputElement | HTMLSelectElement)[] {
+  return Array.from(form.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[name]"));
+}
+
+function fillForm(settings: Record<string, unknown>): void {
+  for (const f of fields()) {
+    const v = getPath(settings, f.name);
+    if (f instanceof HTMLInputElement && f.type === "checkbox") f.checked = v === true;
+    else f.value = v === null || v === undefined ? "" : String(v);
+  }
+}
+
+function readForm(base: Record<string, unknown>): Record<string, unknown> {
+  const out = structuredClone(base);
+  for (const f of fields()) {
+    let v: unknown = f.value;
+    if (f instanceof HTMLInputElement && f.type === "checkbox") v = f.checked;
+    else if (f instanceof HTMLInputElement && f.type === "number") v = Number(f.value);
+    else if (f.name === "lighting.device") v = f.value.trim() === "" ? null : f.value;
+    setPath(out, f.name, v);
+  }
+  return out;
+}
+
+form.addEventListener("input", () => { formDirty = true; });
+form.addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  if (!current) return;
+  const msg = el<HTMLSpanElement>("save-msg");
+  invoke("save_settings", { settings: readForm(current.settings) })
+    .then(() => { formDirty = false; msg.textContent = "Saved."; })
+    .catch((e: unknown) => { msg.textContent = String(e); });
+});
+
+// ---- render ----
+
+function render(s: Snapshot): void {
+  current = s;
+  document.body.dataset["phase"] = s.phase;
+  el("status").textContent = statusText(s);
+  el("hint").textContent = hintText(s);
+  el("progress").textContent = `${s.done} / ${s.total} keys tested`;
+  el("complete").hidden = !s.complete;
+  const unmapped = el("unmapped");
+  unmapped.hidden = s.unmapped.length === 0;
+  unmapped.textContent = `Device LEDs not on the layout: ${s.unmapped.join(", ")}`;
+  if (!formDirty) fillForm(s.settings);
+  renderBoard(s.keys);
+}
+
+// ---- key capture fallback (only used when no OS hook is active) ----
+
+function onKey(ev: KeyboardEvent, down: boolean): void {
+  if (!current) return;
+  if (current.phase === "testing") ev.preventDefault();
+  if (current.inputBackend !== "webview") return;
+  if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement) return;
+  invoke("web_key", { code: ev.code, down }).catch(console.error);
+}
+window.addEventListener("keydown", (ev) => onKey(ev, true));
+window.addEventListener("keyup", (ev) => onKey(ev, false));
+window.addEventListener("contextmenu", (ev) => { if (current?.phase === "testing") ev.preventDefault(); });
+
+for (const [id, cmd] of [["start", "start_test"], ["stop", "stop_test"], ["reset", "reset_test"], ["reconnect", "reconnect"]] as const) {
+  el(id).addEventListener("click", () => { invoke(cmd).catch(console.error); });
+}
+
+void tauri.event.listen<Snapshot>("snapshot", (e) => render(e.payload));
+invoke<Snapshot>("snapshot").then(render).catch(console.error);

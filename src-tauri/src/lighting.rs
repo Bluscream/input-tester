@@ -1,0 +1,236 @@
+//! `OpenRGB` worker: owns the SDK connection and applies colour updates in order.
+
+use anyhow::{Context, Result, anyhow};
+use keytest_core::Rgb;
+use openrgb2::{Color, Controller, DeviceType, OpenRgbClient};
+use serde::Serialize;
+use tokio::sync::mpsc;
+
+const CLIENT_NAME: &str = "rgb-keytest";
+/// Highest SDK protocol `openrgb2` 0.4 speaks; it negotiates down to the server's version.
+/// (The crate's own constant is not exported.)
+const PROTOCOL_VERSION: u32 = 6;
+
+pub enum Command {
+    /// (Re)connect and pick a keyboard; `None` device picks the first keyboard.
+    Connect {
+        host: String,
+        port: u16,
+        device: Option<String>,
+    },
+    Disconnect,
+    /// Remember the current mode and colours, then switch to direct control.
+    Begin,
+    Apply(Vec<Rgb>),
+    /// Put the remembered mode and colours back (if `restore`), then reply.
+    End {
+        restore: bool,
+        done: Option<std::sync::mpsc::Sender<()>>,
+    },
+}
+
+/// What the UI is told about the device.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", tag = "state")]
+pub enum DeviceStatus {
+    #[default]
+    Disabled,
+    Connecting,
+    Connected {
+        name: String,
+        leds: usize,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Reports from the worker back to the app.
+pub enum Report {
+    Status(DeviceStatus),
+    /// LED names and current colours of the selected device.
+    Device {
+        led_names: Vec<String>,
+        colors: Vec<Rgb>,
+    },
+}
+
+struct Connection {
+    // Kept alive: the controller talks through the client's protocol handle.
+    _client: OpenRgbClient,
+    controller: Controller,
+    saved: Option<Saved>,
+}
+
+/// Lighting state from before the test.
+struct Saved {
+    colors: Vec<Color>,
+    mode: String,
+}
+
+pub fn spawn(report: impl Fn(Report) + Send + Sync + 'static) -> mpsc::UnboundedSender<Command> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
+    tauri::async_runtime::spawn(async move {
+        let mut conn: Option<Connection> = None;
+        while let Some(mut cmd) = rx.recv().await {
+            // Only the newest colour frame matters; skip frames already superseded.
+            while matches!(cmd, Command::Apply(_)) {
+                match rx.try_recv() {
+                    Ok(next) => cmd = next,
+                    Err(_) => break,
+                }
+            }
+            if let Err(e) = handle(cmd, &mut conn, &report).await {
+                tracing::warn!("openrgb: {e:#}");
+                report(Report::Status(DeviceStatus::Error {
+                    message: format!("{e:#}"),
+                }));
+            }
+        }
+    });
+    tx
+}
+
+async fn handle(
+    cmd: Command,
+    conn: &mut Option<Connection>,
+    report: &impl Fn(Report),
+) -> Result<()> {
+    match cmd {
+        Command::Connect { host, port, device } => {
+            *conn = None;
+            report(Report::Status(DeviceStatus::Connecting));
+            let c = connect(&host, port, device.as_deref()).await?;
+            let led_names = c
+                .controller
+                .led_iter()
+                .map(|l| l.name().to_owned())
+                .collect();
+            let colors = c
+                .controller
+                .colors()
+                .iter()
+                .map(|c| Rgb::new(c.r, c.g, c.b))
+                .collect();
+            report(Report::Status(DeviceStatus::Connected {
+                name: c.controller.name().to_owned(),
+                leds: c.controller.num_leds(),
+            }));
+            report(Report::Device { led_names, colors });
+            *conn = Some(c);
+        }
+        Command::Disconnect => {
+            *conn = None;
+            report(Report::Status(DeviceStatus::Disabled));
+        }
+        Command::Begin => {
+            let c = conn
+                .as_mut()
+                .ok_or_else(|| anyhow!("Not connected to OpenRGB."))?;
+            c.controller
+                .sync_controller_data()
+                .await
+                .context("reading device state")?;
+            let mode = c.controller.active_mode().name().to_owned();
+            tracing::info!(%mode, "saved lighting state");
+            c.saved = Some(Saved {
+                colors: c.controller.colors().to_vec(),
+                mode,
+            });
+            c.controller
+                .set_controllable_mode()
+                .await
+                .context("switching to direct mode")?;
+        }
+        Command::Apply(colors) => {
+            if let Some(c) = conn.as_ref() {
+                let colors = colors.into_iter().map(|c| Color::new(c.r, c.g, c.b));
+                c.controller
+                    .set_leds(colors)
+                    .await
+                    .context("setting LED colours")?;
+            }
+        }
+        Command::End { restore, done } => {
+            let result = end(conn.as_mut(), restore, report).await;
+            if let Some(done) = done {
+                // The waiter may have given up (exit timeout); nothing to do then.
+                let _ = done.send(());
+            }
+            result?;
+        }
+    }
+    Ok(())
+}
+
+async fn connect(host: &str, port: u16, device: Option<&str>) -> Result<Connection> {
+    let mut client = OpenRgbClient::connect_to((host, port), PROTOCOL_VERSION)
+        .await
+        .with_context(|| format!("connecting to OpenRGB at {host}:{port}"))?;
+    client
+        .set_name(CLIENT_NAME)
+        .await
+        .context("setting client name")?;
+    let controllers = client
+        .get_all_controllers()
+        .await
+        .context("listing devices")?;
+    let controller = controllers
+        .into_iter()
+        .find(|c| match device {
+            Some(name) => c.name() == name,
+            None => c.device_type() == DeviceType::Keyboard,
+        })
+        .ok_or_else(|| match device {
+            Some(name) => anyhow!("No OpenRGB device named {name:?}."),
+            None => anyhow!("OpenRGB reports no keyboard."),
+        })?;
+    tracing::info!(
+        device = controller.name(),
+        leds = controller.num_leds(),
+        "openrgb connected"
+    );
+    Ok(Connection {
+        _client: client,
+        controller,
+        saved: None,
+    })
+}
+
+async fn end(conn: Option<&mut Connection>, restore: bool, report: &impl Fn(Report)) -> Result<()> {
+    let Some(c) = conn else { return Ok(()) };
+    let Some(saved) = c.saved.take() else {
+        return Ok(());
+    };
+    if !restore {
+        return Ok(());
+    }
+    c.controller
+        .set_leds(saved.colors)
+        .await
+        .context("restoring colours")?;
+    // Looked up by name: the controller data was re-read since, so stored indices could drift.
+    if let Some(m) = c.controller.mode_iter().find(|m| m.name() == saved.mode) {
+        m.builder()
+            .execute(&c.controller)
+            .await
+            .context("restoring mode")?;
+    }
+    c.controller
+        .sync_controller_data()
+        .await
+        .context("reading device state")?;
+    let led_names = c
+        .controller
+        .led_iter()
+        .map(|l| l.name().to_owned())
+        .collect();
+    let colors = c
+        .controller
+        .colors()
+        .iter()
+        .map(|c| Rgb::new(c.r, c.g, c.b))
+        .collect();
+    report(Report::Device { led_names, colors });
+    Ok(())
+}

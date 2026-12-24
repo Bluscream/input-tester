@@ -1,0 +1,218 @@
+//! User settings, persisted as JSON by the app. Missing fields fall back to defaults.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{color::Rgb, layout::Layout};
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub layout: Layout,
+    pub input: InputSettings,
+    pub window: WindowSettings,
+    pub exit: ExitSettings,
+    pub lighting: LightingSettings,
+}
+
+/// Where key presses are read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Capture {
+    /// System-wide OS hook: sees every key and can block input.
+    #[default]
+    Hook,
+    /// Only the app window's own key events: no blocking, and the OS keeps keys like Win.
+    Webview,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct InputSettings {
+    pub capture: Capture,
+    /// Swallow all keyboard input system-wide while a test runs.
+    pub block_keyboard: bool,
+    /// Swallow all mouse input system-wide while a test runs.
+    pub block_mouse: bool,
+}
+
+impl Default for InputSettings {
+    fn default() -> Self {
+        Self {
+            capture: Capture::Hook,
+            block_keyboard: true,
+            block_mouse: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WindowSettings {
+    pub fullscreen: bool,
+    pub always_on_top: bool,
+    pub hide_cursor: bool,
+}
+
+impl Default for WindowSettings {
+    fn default() -> Self {
+        Self {
+            fullscreen: true,
+            always_on_top: true,
+            hide_cursor: true,
+        }
+    }
+}
+
+/// What an exit combo does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExitAction {
+    /// End the test and return to the setup screen.
+    #[default]
+    StopTest,
+    /// Close the app.
+    Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExitSettings {
+    pub ctrl_q: bool,
+    pub alt_f4: bool,
+    pub action: ExitAction,
+}
+
+impl Default for ExitSettings {
+    fn default() -> Self {
+        Self {
+            ctrl_q: true,
+            alt_f4: true,
+            action: ExitAction::StopTest,
+        }
+    }
+}
+
+/// A colour plus a brightness percentage applied on top of it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Light {
+    pub color: Rgb,
+    pub brightness: f32,
+}
+
+impl Light {
+    #[must_use]
+    pub fn output(self) -> Rgb {
+        self.color.scaled(self.brightness)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LightingSettings {
+    /// Drive the keyboard LEDs through `OpenRGB`.
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    /// `OpenRGB` device name to use; `None` picks the first keyboard.
+    pub device: Option<String>,
+    /// Keys not yet pressed.
+    pub idle: Light,
+    /// Keys pressed at least once.
+    pub tested: Light,
+    /// Keys currently held down.
+    pub held: Light,
+    /// Put the previous mode and colours back when the test ends.
+    pub restore_on_exit: bool,
+}
+
+impl Default for LightingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            host: "127.0.0.1".to_owned(),
+            port: 6742,
+            device: None,
+            idle: Light {
+                color: Rgb::WHITE,
+                brightness: 1.0,
+            },
+            tested: Light {
+                color: Rgb::GREEN,
+                brightness: 10.0,
+            },
+            held: Light {
+                color: Rgb::GREEN,
+                brightness: 40.0,
+            },
+            restore_on_exit: true,
+        }
+    }
+}
+
+impl Settings {
+    /// Clamps values coming from the UI or a hand-edited file into their valid ranges.
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        let l = &mut self.lighting;
+        for light in [&mut l.idle, &mut l.tested, &mut l.held] {
+            light.brightness = if light.brightness.is_finite() {
+                light.brightness.clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+        }
+        l.host = l.host.trim().to_owned();
+        if l.host.is_empty() {
+            l.host = LightingSettings::default().host;
+        }
+        l.device = l
+            .device
+            .take()
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty());
+        if self.input.capture == Capture::Webview {
+            // Blocking needs the OS hook; a webview cannot swallow system input.
+            self.input.block_keyboard = false;
+            self.input.block_mouse = false;
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_the_original_tool() {
+        let s = Settings::default();
+        assert_eq!(s.lighting.idle.output(), Rgb::new(3, 3, 3));
+        assert_eq!(s.lighting.tested.output(), Rgb::new(0, 26, 0));
+        assert!(s.input.block_keyboard && s.input.block_mouse);
+        assert!(s.exit.ctrl_q && s.exit.alt_f4);
+    }
+
+    #[test]
+    fn partial_json_fills_defaults() -> Result<(), serde_json::Error> {
+        let s: Settings = serde_json::from_str(r#"{"input":{"blockMouse":false}}"#)?;
+        assert!(!s.input.block_mouse);
+        assert!(s.input.block_keyboard);
+        assert_eq!(s.lighting.port, 6742);
+        Ok(())
+    }
+
+    #[test]
+    fn sanitize_clamps_and_disables_blocking_for_webview() {
+        let mut s = Settings::default();
+        s.lighting.held.brightness = f32::NAN;
+        s.lighting.idle.brightness = 400.0;
+        s.lighting.device = Some("  ".to_owned());
+        s.input.capture = Capture::Webview;
+        let s = s.sanitized();
+        assert!(s.lighting.held.brightness.abs() < f32::EPSILON);
+        assert!((s.lighting.idle.brightness - 100.0).abs() < f32::EPSILON);
+        assert_eq!(s.lighting.device, None);
+        assert!(!s.input.block_keyboard && !s.input.block_mouse);
+    }
+}

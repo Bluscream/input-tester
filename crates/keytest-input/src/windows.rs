@@ -1,0 +1,125 @@
+//! Windows backend: `WH_KEYBOARD_LL` and `WH_MOUSE_LL` hooks on a dedicated message-loop thread.
+//!
+//! The only module in the workspace allowed to use `unsafe`; every block states its invariant.
+#![allow(unsafe_code)] // FFI to user32/kernel32 is the whole purpose of this module.
+
+use std::{
+    ptr,
+    sync::mpsc,
+    thread::{self, JoinHandle},
+};
+
+use windows_sys::Win32::{
+    Foundation::{LPARAM, LRESULT, WPARAM},
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+    UI::WindowsAndMessaging::{
+        CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG,
+        PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+        WM_QUIT,
+    },
+};
+
+use crate::{InputError, SHARED};
+
+pub(crate) const NAME: &str = "windows-ll-hooks";
+
+pub(crate) struct Hook {
+    thread_id: u32,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Hook {
+    pub(crate) fn start() -> Result<Self, InputError> {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("input-hook".into())
+            .spawn(move || run(&ready_tx))
+            .map_err(|e| InputError::Install(e.to_string()))?;
+        match ready_rx.recv() {
+            Ok(Ok(thread_id)) => Ok(Self {
+                thread_id,
+                thread: Some(thread),
+            }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(InputError::Install(
+                "hook thread exited during startup".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        // SAFETY: posting a message to a thread id has no memory-safety preconditions; a stale
+        // id merely fails, which is fine during shutdown.
+        unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::error!("input hook thread panicked");
+        }
+    }
+}
+
+/// Hook thread body: install both hooks, pump messages until `WM_QUIT`, uninstall.
+fn run(ready: &mpsc::Sender<Result<u32, InputError>>) {
+    // SAFETY: plain FFI calls with valid arguments. A null module name returns this process's
+    // module handle; the hook procedures are `extern "system"` functions with the exact
+    // `HOOKPROC` signature and live for the whole program.
+    let (thread_id, keyboard, mouse) = unsafe {
+        let module = GetModuleHandleW(ptr::null());
+        (
+            GetCurrentThreadId(),
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0),
+            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0),
+        )
+    };
+    if keyboard.is_null() || mouse.is_null() {
+        let err = std::io::Error::last_os_error();
+        unhook(keyboard, mouse);
+        // The starter is waiting on this channel; if it is gone there is nobody to tell.
+        let _ = ready.send(Err(InputError::Install(err.to_string())));
+        return;
+    }
+    let _ = ready.send(Ok(thread_id));
+
+    // SAFETY: `MSG` is plain data, so all-zero is valid; GetMessageW fills it in.
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    // SAFETY: `msg` is a valid, writable MSG for the duration of each call.
+    while unsafe { GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) } > 0 {}
+    unhook(keyboard, mouse);
+}
+
+fn unhook(keyboard: *mut core::ffi::c_void, mouse: *mut core::ffi::c_void) {
+    for hook in [keyboard, mouse] {
+        if !hook.is_null() {
+            // SAFETY: `hook` is a handle returned by SetWindowsHookExW on this thread and has
+            // not been unhooked yet.
+            unsafe { UnhookWindowsHookEx(hook) };
+        }
+    }
+}
+
+unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    #[allow(clippy::cast_possible_wrap)] // HC_ACTION is 0.
+    if code == HC_ACTION as i32 {
+        // SAFETY: for WH_KEYBOARD_LL with HC_ACTION, lparam points to a valid KBDLLHOOKSTRUCT
+        // for the duration of this call.
+        let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        let down = info.flags & LLKHF_UP == 0;
+        let extended = info.flags & LLKHF_EXTENDED != 0;
+        let key = keytest_core::keys::from_windows(info.vkCode, info.scanCode, extended);
+        if SHARED.on_key(key.map(|k| k.code), down) {
+            return 1;
+        }
+    }
+    // SAFETY: forwarding the unmodified arguments to the next hook, as the API requires.
+    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    #[allow(clippy::cast_possible_wrap)] // HC_ACTION is 0.
+    if code == HC_ACTION as i32 && SHARED.swallow_mouse() {
+        return 1;
+    }
+    // SAFETY: forwarding the unmodified arguments to the next hook, as the API requires.
+    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}

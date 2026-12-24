@@ -1,0 +1,407 @@
+//! Application state: settings, the running session, input hook and device status, plus the
+//! snapshot the UI renders. Every change emits a fresh `snapshot` event.
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use keytest_core::{
+    KeyCode, LedMapping, Rgb, Session, Settings,
+    combo::ExitCombos,
+    keys,
+    settings::{Capture, ExitAction},
+};
+use keytest_input::{Blocking, InputEvent, InputHook};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::lighting::{self, Command, DeviceStatus, Report};
+
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Phase {
+    Setup,
+    Testing,
+}
+
+struct Inner {
+    settings: Settings,
+    phase: Phase,
+    device: DeviceStatus,
+    led_names: Vec<String>,
+    /// Device colours as last read from `OpenRGB` (shown while not testing).
+    live_colors: Vec<Rgb>,
+    session: Session,
+    hook: Option<InputHook>,
+    input_error: Option<String>,
+}
+
+pub struct App {
+    inner: Mutex<Inner>,
+    lighting: UnboundedSender<Command>,
+    handle: AppHandle,
+    settings_path: PathBuf,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KeyView {
+    code: KeyCode,
+    name: &'static str,
+    rect: [f32; 4],
+    led: Option<usize>,
+    testable: bool,
+    color: Rgb,
+    held: bool,
+    tested: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    phase: Phase,
+    settings: Settings,
+    device: DeviceStatus,
+    input_backend: &'static str,
+    input_error: Option<String>,
+    layout: keytest_core::Layout,
+    keys: Vec<KeyView>,
+    unmapped: Vec<String>,
+    done: usize,
+    total: usize,
+    complete: bool,
+}
+
+impl App {
+    pub fn new(handle: AppHandle, settings_path: PathBuf, settings: Settings) -> Arc<Self> {
+        let app = Arc::new_cyclic(|weak: &Weak<Self>| {
+            let weak = weak.clone();
+            let lighting = lighting::spawn(move |report| {
+                if let Some(app) = weak.upgrade() {
+                    app.on_report(report);
+                }
+            });
+            let session = Session::new(LedMapping::resolve(&[], settings.layout), Vec::new());
+            Self {
+                inner: Mutex::new(Inner {
+                    settings,
+                    phase: Phase::Setup,
+                    device: DeviceStatus::Disabled,
+                    led_names: Vec::new(),
+                    live_colors: Vec::new(),
+                    session,
+                    hook: None,
+                    input_error: None,
+                }),
+                lighting,
+                handle,
+                settings_path,
+            }
+        });
+        {
+            let mut inner = app.lock();
+            app.apply_capture(&mut inner);
+            app.connect_lighting(&inner.settings);
+        }
+        app.emit();
+        app
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn send(&self, cmd: Command) {
+        if self.lighting.send(cmd).is_err() {
+            tracing::error!("lighting worker has stopped");
+        }
+    }
+
+    fn connect_lighting(&self, settings: &Settings) {
+        let l = &settings.lighting;
+        if l.enabled {
+            self.send(Command::Connect {
+                host: l.host.clone(),
+                port: l.port,
+                device: l.device.clone(),
+            });
+        } else {
+            self.send(Command::Disconnect);
+        }
+    }
+
+    /// Installs or removes the OS hook to match the capture setting.
+    fn apply_capture(self: &Arc<Self>, inner: &mut Inner) {
+        inner.input_error = None;
+        if inner.settings.input.capture != Capture::Hook {
+            inner.hook = None;
+            return;
+        }
+        if inner.hook.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        match InputHook::start(tx, ExitCombos::from(&inner.settings.exit)) {
+            Ok(hook) => {
+                inner.hook = Some(hook);
+                let weak = Arc::downgrade(self);
+                std::thread::spawn(move || {
+                    for event in rx {
+                        let Some(app) = weak.upgrade() else { break };
+                        app.on_input(event);
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::warn!("input hook unavailable, using window events: {e}");
+                inner.input_error = Some(e.to_string());
+            }
+        }
+    }
+
+    fn rebuild_session(inner: &mut Inner) {
+        let mapping = LedMapping::resolve(&inner.led_names, inner.settings.layout);
+        inner.session = Session::new(mapping, inner.led_names.clone());
+    }
+
+    fn on_report(&self, report: Report) {
+        {
+            let mut inner = self.lock();
+            match report {
+                Report::Status(status) => inner.device = status,
+                Report::Device { led_names, colors } => {
+                    if led_names != inner.led_names {
+                        inner.led_names = led_names;
+                        Self::rebuild_session(&mut inner);
+                    }
+                    inner.live_colors = colors;
+                }
+            }
+        }
+        self.emit();
+    }
+
+    fn on_input(&self, event: InputEvent) {
+        match event {
+            InputEvent::Key { code, down } => self.on_key(code, down),
+            InputEvent::Exit => {
+                let action = {
+                    let inner = self.lock();
+                    (inner.phase == Phase::Testing).then_some(inner.settings.exit.action)
+                };
+                match action {
+                    Some(ExitAction::StopTest) => self.stop_test(),
+                    Some(ExitAction::Quit) => self.quit(),
+                    None => {}
+                }
+            }
+        }
+    }
+
+    fn on_key(&self, code: KeyCode, down: bool) {
+        {
+            let mut inner = self.lock();
+            if !inner.session.on_key(code, down) {
+                return;
+            }
+            if inner.phase == Phase::Testing && inner.device_connected() {
+                self.send(Command::Apply(
+                    inner.session.led_colors(&inner.settings.lighting),
+                ));
+            }
+        }
+        self.emit();
+    }
+
+    /// Key event from the window itself (used when no OS hook is active).
+    pub fn web_key(&self, code: &str, down: bool) {
+        if self.lock().hook.is_some() {
+            return; // The hook already reports every key; avoid double counting.
+        }
+        if let Some(key) = keys::by_code(code) {
+            self.on_key(key.code, down);
+        }
+    }
+
+    pub fn start_test(&self) {
+        {
+            let mut inner = self.lock();
+            if inner.phase == Phase::Testing {
+                return;
+            }
+            inner.phase = Phase::Testing;
+            inner.session.reset();
+            let s = inner.settings.clone();
+            if let Some(hook) = &inner.hook {
+                hook.set_blocking(Blocking {
+                    keyboard: s.input.block_keyboard,
+                    mouse: s.input.block_mouse,
+                });
+            }
+            if inner.device_connected() {
+                self.send(Command::Begin);
+                self.send(Command::Apply(inner.session.led_colors(&s.lighting)));
+            }
+            self.set_window_mode(&s, true);
+        }
+        self.emit();
+    }
+
+    pub fn stop_test(&self) {
+        self.end_test(None);
+        self.emit();
+    }
+
+    fn end_test(&self, done: Option<mpsc::Sender<()>>) {
+        let mut inner = self.lock();
+        if inner.phase != Phase::Testing {
+            return;
+        }
+        inner.phase = Phase::Setup;
+        if let Some(hook) = &inner.hook {
+            hook.set_blocking(Blocking::default());
+        }
+        let s = inner.settings.clone();
+        self.send(Command::End {
+            restore: s.lighting.restore_on_exit,
+            done,
+        });
+        self.set_window_mode(&s, false);
+    }
+
+    pub fn reset_test(&self) {
+        let mut inner = self.lock();
+        inner.session.reset();
+        if inner.phase == Phase::Testing && inner.device_connected() {
+            self.send(Command::Apply(
+                inner.session.led_colors(&inner.settings.lighting),
+            ));
+        }
+        drop(inner);
+        self.emit();
+    }
+
+    /// Ends any test (waiting briefly for the lighting restore), then exits.
+    pub fn quit(&self) {
+        let (tx, rx) = mpsc::channel();
+        self.end_test(Some(tx));
+        // No reply within the timeout (or no test running) still exits.
+        let _ = rx.recv_timeout(RESTORE_TIMEOUT);
+        self.handle.exit(0);
+    }
+
+    pub fn reconnect(&self) {
+        self.connect_lighting(&self.lock().settings);
+    }
+
+    pub fn save_settings(self: &Arc<Self>, settings: Settings) -> Result<()> {
+        let settings = settings.sanitized();
+        if self.lock().phase == Phase::Testing {
+            bail!("Settings cannot change while a test is running.");
+        }
+        let json = serde_json::to_string_pretty(&settings).context("serializing settings")?;
+        if let Some(dir) = self.settings_path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        std::fs::write(&self.settings_path, json)
+            .with_context(|| format!("writing {}", self.settings_path.display()))?;
+        {
+            let mut inner = self.lock();
+            let old = std::mem::replace(&mut inner.settings, settings.clone());
+            if old.layout != settings.layout {
+                Self::rebuild_session(&mut inner);
+            }
+            if old.input.capture != settings.input.capture {
+                self.apply_capture(&mut inner);
+            }
+            if let Some(hook) = &inner.hook {
+                hook.set_combos(ExitCombos::from(&settings.exit));
+            }
+            let l = (&old.lighting, &settings.lighting);
+            if (l.0.enabled, &l.0.host, l.0.port, &l.0.device)
+                != (l.1.enabled, &l.1.host, l.1.port, &l.1.device)
+            {
+                self.connect_lighting(&settings);
+            }
+        }
+        self.emit();
+        Ok(())
+    }
+
+    fn set_window_mode(&self, s: &Settings, testing: bool) {
+        let Some(window) = self.handle.get_webview_window("main") else {
+            return;
+        };
+        let w = &s.window;
+        let results = [
+            window.set_fullscreen(testing && w.fullscreen),
+            window.set_always_on_top(testing && w.always_on_top),
+            window.set_cursor_visible(!(testing && w.hide_cursor)),
+            if testing { window.set_focus() } else { Ok(()) },
+        ];
+        for e in results.into_iter().filter_map(Result::err) {
+            tracing::warn!("window change failed: {e}");
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let inner = self.lock();
+        let s = &inner.session;
+        let lighting = &inner.settings.lighting;
+        let live = inner.phase == Phase::Setup && !inner.live_colors.is_empty();
+        let keys = s
+            .mapping()
+            .keys
+            .iter()
+            .map(|k| KeyView {
+                code: k.code,
+                name: k.name,
+                rect: k.rect,
+                led: k.led,
+                testable: k.testable,
+                color: match k.led.and_then(|i| inner.live_colors.get(i)) {
+                    Some(c) if live => *c,
+                    _ => s.key_color(k.code, lighting),
+                },
+                held: s.held().contains(&k.code),
+                tested: s.tested().contains(&k.code),
+            })
+            .collect();
+        let (done, total) = s.progress();
+        Snapshot {
+            phase: inner.phase,
+            settings: inner.settings.clone(),
+            device: inner.device.clone(),
+            input_backend: if inner.hook.is_some() {
+                InputHook::BACKEND
+            } else {
+                "webview"
+            },
+            input_error: inner.input_error.clone(),
+            layout: s.mapping().layout,
+            keys,
+            unmapped: s.mapping().unmapped.clone(),
+            done,
+            total,
+            complete: s.is_complete(),
+        }
+    }
+
+    fn emit(&self) {
+        if let Err(e) = self.handle.emit("snapshot", self.snapshot()) {
+            tracing::warn!("emitting snapshot failed: {e}");
+        }
+    }
+}
+
+impl Inner {
+    fn device_connected(&self) -> bool {
+        matches!(self.device, DeviceStatus::Connected { .. })
+    }
+}
