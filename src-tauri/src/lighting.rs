@@ -1,8 +1,8 @@
 //! `OpenRGB` worker: owns the SDK connection and applies colour updates in order.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use keytest_core::Rgb;
-use openrgb2::{Color, Controller, DeviceType, OpenRgbClient};
+use openrgb2::{Color, Controller, ControllerModeKind, DeviceType, OpenRgbClient};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
@@ -101,22 +101,8 @@ async fn handle(
             *conn = None;
             report(Report::Status(DeviceStatus::Connecting));
             let c = connect(&host, port, device.as_deref()).await?;
-            let led_names = c
-                .controller
-                .led_iter()
-                .map(|l| l.name().to_owned())
-                .collect();
-            let colors = c
-                .controller
-                .colors()
-                .iter()
-                .map(|c| Rgb::new(c.r, c.g, c.b))
-                .collect();
-            report(Report::Status(DeviceStatus::Connected {
-                name: c.controller.name().to_owned(),
-                leds: c.controller.num_leds(),
-            }));
-            report(Report::Device { led_names, colors });
+            report_connected(&c, report);
+            report_device(&c, report);
             *conn = Some(c);
         }
         Command::Disconnect => {
@@ -127,23 +113,28 @@ async fn handle(
             let c = conn
                 .as_mut()
                 .ok_or_else(|| anyhow!("Not connected to OpenRGB."))?;
+            c.saved = None;
             c.controller
                 .sync_controller_data()
                 .await
                 .context("reading device state")?;
+            // `active_mode()` panics (inside openrgb2) for a device without modes.
+            if c.controller.modes().is_empty() {
+                bail!("{} reports no lighting modes.", c.controller.name());
+            }
             let mode = c.controller.active_mode().name().to_owned();
-            tracing::info!(%mode, "saved lighting state");
-            c.saved = Some(Saved {
-                colors: c.controller.colors().to_vec(),
-                mode,
-            });
+            let colors = c.controller.colors().to_vec();
             c.controller
                 .set_controllable_mode()
                 .await
                 .context("switching to direct mode")?;
+            // Only now may Apply write colours: everything it changes can be put back.
+            tracing::info!(%mode, "saved lighting state");
+            c.saved = Some(Saved { colors, mode });
+            report_connected(c, report); // clears an error left by an earlier test
         }
         Command::Apply(colors) => {
-            if let Some(c) = conn.as_ref() {
+            if let Some(c) = conn.as_ref().filter(|c| c.saved.is_some()) {
                 let colors = colors.into_iter().map(|c| Color::new(c.r, c.g, c.b));
                 c.controller
                     .set_leds(colors)
@@ -202,24 +193,43 @@ async fn end(conn: Option<&mut Connection>, restore: bool, report: &impl Fn(Repo
     let Some(saved) = c.saved.take() else {
         return Ok(());
     };
-    if !restore {
-        return Ok(());
+    if restore {
+        // Mode first: some controllers reload stored colours on a mode change. Looked up by
+        // name, since the controller data was re-read and indices could drift.
+        let mut direct = false;
+        if let Some(m) = c.controller.mode_iter().find(|m| m.name() == saved.mode) {
+            direct = m.kind() == ControllerModeKind::Direct;
+            m.builder()
+                .execute(&c.controller)
+                .await
+                .context("restoring mode")?;
+        }
+        // Per-LED colours only mean something in direct mode; writing them in an effect mode
+        // can force some devices back to static colour.
+        if direct {
+            c.controller
+                .set_leds(saved.colors)
+                .await
+                .context("restoring colours")?;
+        }
     }
-    c.controller
-        .set_leds(saved.colors)
-        .await
-        .context("restoring colours")?;
-    // Looked up by name: the controller data was re-read since, so stored indices could drift.
-    if let Some(m) = c.controller.mode_iter().find(|m| m.name() == saved.mode) {
-        m.builder()
-            .execute(&c.controller)
-            .await
-            .context("restoring mode")?;
-    }
+    // Re-read either way, so the UI shows what the keyboard shows now.
     c.controller
         .sync_controller_data()
         .await
         .context("reading device state")?;
+    report_device(c, report);
+    Ok(())
+}
+
+fn report_connected(c: &Connection, report: &impl Fn(Report)) {
+    report(Report::Status(DeviceStatus::Connected {
+        name: c.controller.name().to_owned(),
+        leds: c.controller.num_leds(),
+    }));
+}
+
+fn report_device(c: &Connection, report: &impl Fn(Report)) {
     let led_names = c
         .controller
         .led_iter()
@@ -232,5 +242,4 @@ async fn end(conn: Option<&mut Connection>, restore: bool, report: &impl Fn(Repo
         .map(|c| Rgb::new(c.r, c.g, c.b))
         .collect();
     report(Report::Device { led_names, colors });
-    Ok(())
 }

@@ -45,6 +45,8 @@
             </label>
             <label><input type="checkbox" name="input.blockKeyboard" /> Block keyboard during test</label>
             <label><input type="checkbox" name="input.blockMouse" /> Block mouse during test</label>
+            <label title="Blocking is always released after this long, even if no exit key works.">Failsafe release after
+              <input type="number" name="input.failsafeSeconds" min="30" max="3600" step="30" /> s</label>
             <label>Layout
               <select name="layout">
                 <option value="auto">Auto-detect</option>
@@ -57,6 +59,7 @@
             <legend>Exit</legend>
             <label><input type="checkbox" name="exit.ctrlQ" /> Ctrl + Q</label>
             <label><input type="checkbox" name="exit.altF4" /> Alt + F4</label>
+            <p class="note">While input is blocked, at least one combo stays on.</p>
             <label>Exit combo
               <select name="exit.action">
                 <option value="stop-test">Ends the test</option>

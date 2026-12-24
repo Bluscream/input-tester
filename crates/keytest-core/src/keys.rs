@@ -341,6 +341,8 @@ pub static KEYS: &[KeyDef] = &[
 /// Windows virtual-key codes whose scan codes are unreliable in low-level hooks.
 const VK_PAUSE: u32 = 0x13;
 const VK_NUMLOCK: u32 = 0x90;
+const VK_LSHIFT: u32 = 0xA0;
+const VK_RSHIFT: u32 = 0xA1;
 
 /// The `LLKHF_EXTENDED` scan code Windows reports for the phantom Ctrl that `AltGr` sends.
 pub const ALTGR_PHANTOM_CTRL_SCAN: u32 = 0x21D;
@@ -351,6 +353,9 @@ pub fn from_windows(vk: u32, scan: u32, extended: bool) -> Option<&'static KeyDe
     match vk {
         VK_PAUSE => return by_code("Pause"),
         VK_NUMLOCK => return by_code("NumLock"),
+        // Low-level hooks have been seen to flag Right Shift as extended; the VK is unambiguous.
+        VK_RSHIFT => return by_code("ShiftRight"),
+        VK_LSHIFT => return by_code("ShiftLeft"),
         _ => {}
     }
     if scan == ALTGR_PHANTOM_CTRL_SCAN {
@@ -427,6 +432,17 @@ mod tests {
             from_windows(VK_NUMLOCK, 0x45, false).map(|k| k.code.0),
             Some("NumLock")
         );
+    }
+
+    // Regression (audit #4): Right Shift must resolve whether or not the extended flag is set.
+    #[test]
+    fn right_shift_resolves_with_either_extended_flag() {
+        for extended in [false, true] {
+            assert_eq!(
+                from_windows(VK_RSHIFT, 0x36, extended).map(|k| k.code.0),
+                Some("ShiftRight")
+            );
+        }
     }
 
     // Regression: AltGr on German layouts injects a Left Control press with this scan code,

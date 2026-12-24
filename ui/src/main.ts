@@ -196,8 +196,13 @@ form.addEventListener("submit", (ev) => {
   ev.preventDefault();
   if (!current) return;
   const msg = el<HTMLSpanElement>("save-msg");
-  invoke("save_settings", { settings: readForm(current.settings) })
-    .then(() => { formDirty = false; msg.textContent = "Saved."; })
+  invoke<Snapshot>("save_settings", { settings: readForm(current.settings) })
+    .then((snap) => {
+      // Re-fill from what was actually stored (values may have been clamped or forced).
+      formDirty = false;
+      render(snap);
+      msg.textContent = "Saved.";
+    })
     .catch((e: unknown) => { msg.textContent = String(e); });
 });
 

@@ -250,14 +250,17 @@ impl DeviceTask {
                             break;
                         }
                     };
+                    let before = SHARED.blocking();
                     if kind.keyboard && event.event_type() == EventType::KEY {
-                        let before = SHARED.blocking();
                         let key = keytest_core::keys::from_evdev(event.code());
                         // value: 0 = release, 1 = press, 2 = auto-repeat.
                         SHARED.on_key(key.map(|k| k.code), event.value() != 0);
-                        if SHARED.blocking() != before {
-                            ctx.changed.send_replace(()); // exit combo: tell the other devices
-                        }
+                    } else {
+                        SHARED.check_failsafe();
+                    }
+                    if SHARED.blocking() != before {
+                        // Exit combo or failsafe: release the other devices too.
+                        ctx.changed.send_replace(());
                     }
                 }
                 Ok(()) = on_change.changed() => {}
@@ -270,6 +273,13 @@ impl DeviceTask {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&path);
+        // A fast replug can recreate the node before this slot was freed, so its CREATE was
+        // dropped as a duplicate; pick it up here instead.
+        if !*ctx.stop.borrow()
+            && let Ok(dev) = Device::open(&path)
+        {
+            ctx.spawn(path, dev);
+        }
     }
 }
 

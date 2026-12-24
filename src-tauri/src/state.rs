@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use keytest_core::{
     KeyCode, LedMapping, Rgb, Session, Settings,
-    combo::ExitCombos,
+    combo::{ComboDetector, ExitCombos},
     keys,
     settings::{Capture, ExitAction},
 };
@@ -40,6 +40,10 @@ struct Inner {
     session: Session,
     hook: Option<InputHook>,
     input_error: Option<String>,
+    /// Bumped on every test start and end; a failsafe timer only acts on its own test.
+    test_id: u64,
+    /// Exit-combo detection for window key events (the hook has its own).
+    web_combo: ComboDetector,
 }
 
 pub struct App {
@@ -98,6 +102,8 @@ impl App {
                     session,
                     hook: None,
                     input_error: None,
+                    test_id: 0,
+                    web_combo: ComboDetector::new(),
                 }),
                 lighting,
                 handle,
@@ -176,7 +182,10 @@ impl App {
             match report {
                 Report::Status(status) => inner.device = status,
                 Report::Device { led_names, colors } => {
-                    if led_names != inner.led_names {
+                    if led_names != inner.led_names && inner.phase == Phase::Testing {
+                        // Rebuilding would wipe the progress of the running test.
+                        tracing::warn!("device layout changed mid-test; keeping the current map");
+                    } else if led_names != inner.led_names {
                         inner.led_names = led_names;
                         Self::rebuild_session(&mut inner);
                     }
@@ -190,7 +199,12 @@ impl App {
     fn on_input(&self, event: InputEvent) {
         match event {
             InputEvent::Key { code, down } => self.on_key(code, down),
+            InputEvent::Failsafe => {
+                tracing::warn!("failsafe timeout reached; ending the test");
+                self.stop_test();
+            }
             InputEvent::Exit => {
+                tracing::info!("exit combo pressed");
                 let action = {
                     let inner = self.lock();
                     (inner.phase == Phase::Testing).then_some(inner.settings.exit.action)
@@ -215,40 +229,77 @@ impl App {
                     inner.session.led_colors(&inner.settings.lighting),
                 ));
             }
+            // Every key worked: free the machine; the result stays on screen until "End test".
+            if inner.phase == Phase::Testing
+                && inner.session.is_complete()
+                && let Some(hook) = &inner.hook
+            {
+                hook.disarm();
+            }
         }
         self.emit();
     }
 
     /// Key event from the window itself (used when no OS hook is active).
     pub fn web_key(&self, code: &str, down: bool) {
-        if self.lock().hook.is_some() {
-            return; // The hook already reports every key; avoid double counting.
-        }
-        if let Some(key) = keys::by_code(code) {
-            self.on_key(key.code, down);
+        let Some(key) = keys::by_code(code) else {
+            return;
+        };
+        let exit = {
+            let mut inner = self.lock();
+            if inner.hook.is_some() {
+                return; // The hook already reports every key; avoid double counting.
+            }
+            let combos = ExitCombos::from(&inner.settings.exit);
+            inner.phase == Phase::Testing && inner.web_combo.on_key(Some(key.code), down, combos)
+        };
+        self.on_key(key.code, down);
+        if exit {
+            self.on_input(InputEvent::Exit);
         }
     }
 
-    pub fn start_test(&self) {
+    pub fn start_test(self: &Arc<Self>) {
         {
             let mut inner = self.lock();
             if inner.phase == Phase::Testing {
                 return;
             }
+            if matches!(inner.device, DeviceStatus::Connecting) {
+                // Begin would be skipped and the arriving device map would wipe progress.
+                tracing::info!("start ignored: OpenRGB is still connecting");
+                return;
+            }
             inner.phase = Phase::Testing;
+            inner.test_id += 1;
             inner.session.reset();
+            inner.web_combo.reset();
             let s = inner.settings.clone();
+            let failsafe = Duration::from_secs(u64::from(s.input.failsafe_seconds));
             if let Some(hook) = &inner.hook {
-                hook.set_blocking(Blocking {
+                let blocking = Blocking {
                     keyboard: s.input.block_keyboard,
                     mouse: s.input.block_mouse,
-                });
+                };
+                hook.arm(blocking, failsafe);
             }
             if inner.device_connected() {
                 self.send(Command::Begin);
                 self.send(Command::Apply(inner.session.led_colors(&s.lighting)));
             }
             self.set_window_mode(&s, true);
+            // The backend enforces the failsafe on input events; this timer also ends the test
+            // (window, lighting) when no input arrives at all.
+            let (weak, id) = (Arc::downgrade(self), inner.test_id);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(failsafe).await;
+                if let Some(app) = weak.upgrade()
+                    && app.lock().test_id == id
+                {
+                    tracing::warn!("failsafe timer fired; ending the test");
+                    app.stop_test();
+                }
+            });
         }
         self.emit();
     }
@@ -264,8 +315,9 @@ impl App {
             return;
         }
         inner.phase = Phase::Setup;
+        inner.test_id += 1; // cancels this test's failsafe timer
         if let Some(hook) = &inner.hook {
-            hook.set_blocking(Blocking::default());
+            hook.disarm();
         }
         let s = inner.settings.clone();
         self.send(Command::End {
@@ -300,7 +352,9 @@ impl App {
         self.connect_lighting(&self.lock().settings);
     }
 
-    pub fn save_settings(self: &Arc<Self>, settings: Settings) -> Result<()> {
+    /// Saves and applies settings; returns the resulting snapshot so the form can show the
+    /// sanitized values.
+    pub fn save_settings(self: &Arc<Self>, settings: Settings) -> Result<Snapshot> {
         let settings = settings.sanitized();
         if self.lock().phase == Phase::Testing {
             bail!("Settings cannot change while a test is running.");
@@ -331,7 +385,7 @@ impl App {
             }
         }
         self.emit();
-        Ok(())
+        Ok(self.snapshot())
     }
 
     fn set_window_mode(&self, s: &Settings, testing: bool) {

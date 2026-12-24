@@ -17,7 +17,7 @@ pub fn snapshot(app: AppState<'_>) -> Snapshot {
 }
 
 #[tauri::command]
-pub fn save_settings(app: AppState<'_>, settings: Settings) -> Result<(), String> {
+pub fn save_settings(app: AppState<'_>, settings: Settings) -> Result<Snapshot, String> {
     app.save_settings(settings).map_err(|e| format!("{e:#}"))
 }
 

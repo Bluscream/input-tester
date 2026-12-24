@@ -33,7 +33,13 @@ pub struct InputSettings {
     pub block_keyboard: bool,
     /// Swallow all mouse input system-wide while a test runs.
     pub block_mouse: bool,
+    /// Blocking is released by the input backend itself after this many seconds, whatever
+    /// else happens (a dead exit key, a hung app). Clamped to [`FAILSAFE_RANGE`].
+    pub failsafe_seconds: u32,
 }
+
+/// Allowed failsafe timeout, in seconds.
+pub const FAILSAFE_RANGE: std::ops::RangeInclusive<u32> = 30..=3600;
 
 impl Default for InputSettings {
     fn default() -> Self {
@@ -41,6 +47,7 @@ impl Default for InputSettings {
             capture: Capture::Hook,
             block_keyboard: true,
             block_mouse: true,
+            failsafe_seconds: 600,
         }
     }
 }
@@ -176,6 +183,19 @@ impl Settings {
             self.input.block_keyboard = false;
             self.input.block_mouse = false;
         }
+        if l.port == 0 {
+            l.port = LightingSettings::default().port;
+        }
+        let range = FAILSAFE_RANGE;
+        self.input.failsafe_seconds = self
+            .input
+            .failsafe_seconds
+            .clamp(*range.start(), *range.end());
+        // Blocking with no exit combo would leave only Ctrl+Alt+Del (or the power button).
+        let blocking = self.input.block_keyboard || self.input.block_mouse;
+        if blocking && !self.exit.ctrl_q && !self.exit.alt_f4 {
+            self.exit.ctrl_q = true;
+        }
         self
     }
 }
@@ -214,5 +234,40 @@ mod tests {
         assert!((s.lighting.idle.brightness - 100.0).abs() < f32::EPSILON);
         assert_eq!(s.lighting.device, None);
         assert!(!s.input.block_keyboard && !s.input.block_mouse);
+    }
+
+    // Regression: both exit combos could be unticked while blocking stayed on (audit #1).
+    #[test]
+    fn blocking_always_keeps_an_exit_combo() {
+        let mut s = Settings::default();
+        s.exit.ctrl_q = false;
+        s.exit.alt_f4 = false;
+        let s = s.sanitized();
+        assert!(s.exit.ctrl_q);
+
+        let mut s = Settings {
+            exit: ExitSettings {
+                ctrl_q: false,
+                alt_f4: false,
+                action: ExitAction::StopTest,
+            },
+            ..Settings::default()
+        };
+        s.input.block_keyboard = false;
+        s.input.block_mouse = false;
+        assert!(
+            !s.sanitized().exit.ctrl_q,
+            "no blocking, so no exit combo is needed"
+        );
+    }
+
+    #[test]
+    fn sanitize_fixes_port_and_failsafe() {
+        let mut s = Settings::default();
+        s.lighting.port = 0;
+        s.input.failsafe_seconds = 1;
+        let s = s.sanitized();
+        assert_eq!(s.lighting.port, 6742);
+        assert_eq!(s.input.failsafe_seconds, 30);
     }
 }

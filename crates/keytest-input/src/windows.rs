@@ -5,7 +5,10 @@
 
 use std::{
     ptr,
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
 };
 
@@ -22,6 +25,9 @@ use windows_sys::Win32::{
 use crate::{InputError, SHARED};
 
 pub(crate) const NAME: &str = "windows-ll-hooks";
+
+/// Per virtual key: its last press reached Windows, so its release must too.
+static PASSED_DOWN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 
 pub(crate) struct Hook {
     thread_id: u32,
@@ -111,7 +117,18 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let down = info.flags & LLKHF_UP == 0;
         let extended = info.flags & LLKHF_EXTENDED != 0;
         let key = keytest_core::keys::from_windows(info.vkCode, info.scanCode, extended);
-        if SHARED.on_key(key.map(|k| k.code), down) {
+        let swallow = SHARED.on_key(key.map(|k| k.code), down);
+        // Windows tracks key state from what reaches it: a release must follow a press that
+        // got through, or the key stays "down" after the test (e.g. the Enter that started it).
+        let passed = PASSED_DOWN.get(info.vkCode as usize);
+        let release_owed = !down && passed.is_some_and(|p| p.swap(false, Ordering::Relaxed));
+        if down
+            && !swallow
+            && let Some(p) = passed
+        {
+            p.store(true, Ordering::Relaxed);
+        }
+        if swallow && !release_owed {
             return 1;
         }
     }
