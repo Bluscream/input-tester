@@ -63,6 +63,11 @@ pub fn show_hidden(app: AppState<'_>, show: bool) {
 }
 
 #[tauri::command]
+pub fn skip_device(app: AppState<'_>) {
+    app.skip_device();
+}
+
+#[tauri::command]
 pub fn quit(app: AppState<'_>) {
     app.quit();
 }

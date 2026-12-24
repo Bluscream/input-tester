@@ -206,6 +206,13 @@ impl Devices {
         out
     }
 
+    /// The visible devices as a test-run queue: id, name, kind.
+    pub fn run_queue(&self) -> Vec<(DeviceId, String, DeviceKind)> {
+        self.visible()
+            .map(|d| (d.info.id.clone(), d.info.name.clone(), d.info.kind))
+            .collect()
+    }
+
     /// Number of devices currently hidden (and plugged in).
     pub fn hidden_count(&self) -> usize {
         self.map

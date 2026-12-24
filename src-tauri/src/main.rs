@@ -6,6 +6,7 @@
 mod commands;
 mod devices;
 mod lighting;
+mod run;
 mod state;
 
 use std::{path::Path, sync::Arc};
@@ -86,6 +87,7 @@ fn main() -> anyhow::Result<()> {
             commands::select_device,
             commands::set_device_hidden,
             commands::show_hidden,
+            commands::skip_device,
             commands::quit
         ])
         .build(tauri::generate_context!())?;

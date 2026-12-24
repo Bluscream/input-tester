@@ -18,8 +18,14 @@
 
     <main>
       <section class="test-head test-only">
-        <h2>Keyboard test</h2>
+        <h2 id="test-title">Test</h2>
+        <p id="run-step"></p>
         <p id="hint"></p>
+      </section>
+
+      <section id="run-summary" class="run-summary setup-only" hidden>
+        <h2>Last run</h2>
+        <ul id="run-results"></ul>
       </section>
 
       <div class="workspace">
@@ -123,6 +129,7 @@
       </section>
 
       <section class="test-only test-actions">
+        <button id="skip" type="button">Skip this device</button>
         <button id="reset" type="button">Reset progress</button>
         <button id="stop" type="button">End test</button>
       </section>

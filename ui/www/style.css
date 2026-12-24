@@ -22,6 +22,8 @@
 }
 
 * { box-sizing: border-box; }
+/* `hidden` must win over any display rule (a flex container ignored it, leaving a stale drawing). */
+[hidden] { display: none !important; }
 
 body {
   margin: 0;
@@ -175,6 +177,14 @@ body[data-phase="testing"] .workspace { grid-template-columns: 1fr; }
 .visual .mark { fill: var(--held); }
 .visual .grid { stroke: var(--line); stroke-dasharray: 4 4; }
 .visual.joystick .thumb { fill: var(--held); }
+.run-summary { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 16px; margin-bottom: 16px; }
+.run-summary h2 { font-size: 15px; margin: 0 0 6px; }
+.run-summary ul { margin: 0; padding-left: 0; list-style: none; }
+.run-summary li { padding: 2px 0; }
+.run-summary li.ok { color: var(--accent); }
+.run-summary li.partial { color: #b45309; }
+.run-summary li.skipped { color: var(--muted); }
+#run-step { font-weight: 600; color: var(--held); }
 .settings { margin-top: 16px; }
 .settings h2 { font-size: 15px; margin: 0 0 8px; }
 #settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }

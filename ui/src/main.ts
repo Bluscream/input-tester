@@ -38,12 +38,16 @@ interface DeviceView {
   hidden: boolean;
 }
 
+interface RunResult { id: string; name: string; kind: DeviceKind; done: number; total: number; skipped: boolean }
+interface RunView { index: number; count: number; results: RunResult[]; finished: boolean }
+
 interface Snapshot {
   devices: DeviceView[];
   selected: string;
   selectedKind: DeviceKind;
   hiddenCount: number;
   showHidden: boolean;
+  run: RunView | null;
   phase: "setup" | "testing";
   settings: Record<string, unknown>;
   device: DeviceStatus;
@@ -290,6 +294,27 @@ function renderDevicePanel(d: DeviceView): void {
   if (axisNames.length === 0 && d.info.kind !== "mouse") axes.textContent = "Move a stick, trigger or pedal to list it.";
 }
 
+// ---- guided run ----
+
+function renderRun(s: Snapshot, selected: DeviceView | undefined): void {
+  const run = s.run;
+  el("test-title").textContent = selected ? `${KIND_ICON[selected.info.kind]} ${selected.info.name}` : "Test";
+  el("run-step").textContent = run && !run.finished ? `Device ${run.index + 1} of ${run.count}` : "";
+  el("skip").hidden = !run || run.finished || run.index + 1 > run.count;
+  const summary = el("run-summary");
+  summary.hidden = !run || !run.finished || run.results.length === 0;
+  if (run?.finished) {
+    el("run-results").replaceChildren(...run.results.map((r) => {
+      const li = document.createElement("li");
+      const ok = !r.skipped && r.total > 0 && r.done === r.total;
+      li.className = ok ? "ok" : r.skipped ? "skipped" : "partial";
+      const status = ok ? "✓ all tested" : r.skipped ? `skipped (${r.done}/${r.total})` : `${r.done}/${r.total}`;
+      li.textContent = `${KIND_ICON[r.kind]} ${r.name} — ${status}`;
+      return li;
+    }));
+  }
+}
+
 // ---- status ----
 
 function statusText(s: Snapshot): string {
@@ -386,6 +411,7 @@ function render(s: Snapshot): void {
   el("keyboard-view").hidden = !isKeyboard;
   el("device-view").hidden = isKeyboard;
   renderDeviceList(s);
+  renderRun(s, selected);
   if (selected && !isKeyboard) renderDevicePanel(selected);
   el("complete").hidden = !s.complete;
   const unmapped = el("unmapped");
@@ -409,7 +435,7 @@ window.addEventListener("keydown", (ev) => onKey(ev, true));
 window.addEventListener("keyup", (ev) => onKey(ev, false));
 window.addEventListener("contextmenu", (ev) => { if (current?.phase === "testing") ev.preventDefault(); });
 
-for (const [id, cmd] of [["start", "start_test"], ["stop", "stop_test"], ["reset", "reset_test"], ["reconnect", "reconnect"]] as const) {
+for (const [id, cmd] of [["start", "start_test"], ["stop", "stop_test"], ["reset", "reset_test"], ["reconnect", "reconnect"], ["skip", "skip_device"]] as const) {
   el(id).addEventListener("click", () => { invoke(cmd).catch(console.error); });
 }
 

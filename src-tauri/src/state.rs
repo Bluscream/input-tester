@@ -26,6 +26,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::{
     devices::{DeviceView, Devices},
     lighting::{self, Command, DeviceStatus, Report},
+    run::{Run, RunView},
 };
 use input_tester_capture::devices::{DeviceEvent, DeviceMonitor};
 use input_tester_core::device::{DeviceId, DeviceKind};
@@ -33,6 +34,8 @@ use input_tester_core::device::{DeviceId, DeviceKind};
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Frame interval while keys fade (~30 fps; also caps the `OpenRGB` update rate).
 const FADE_FRAME: Duration = Duration::from_millis(33);
+/// How long a fully tested device stays on screen before the run moves to the next one.
+const ADVANCE_DELAY: Duration = Duration::from_millis(900);
 /// How long device input is batched before the UI is updated (~60 fps).
 const EMIT_BATCH: Duration = Duration::from_millis(16);
 
@@ -62,6 +65,8 @@ struct Inner {
     monitor: Option<DeviceMonitor>,
     /// The device list also shows hidden devices (so they can be unhidden). Not persisted.
     show_hidden: bool,
+    /// The current (or last finished) guided run over all devices.
+    run: Option<Run>,
 }
 
 pub struct App {
@@ -109,6 +114,7 @@ pub struct Snapshot {
     selected_kind: DeviceKind,
     hidden_count: usize,
     show_hidden: bool,
+    run: Option<RunView>,
 }
 
 impl App {
@@ -136,6 +142,7 @@ impl App {
                     devices: Devices::new(&settings.hidden_devices),
                     monitor: None,
                     show_hidden: false,
+                    run: None,
                     settings,
                 }),
                 lighting,
@@ -226,17 +233,103 @@ impl App {
         if !inner.devices.apply(event) {
             return;
         }
-        // A fully tested device frees the machine; the result stays until "End test".
         if inner.phase == Phase::Testing
             && let Some((done, total)) = inner.devices.selected_progress()
             && total > 0
             && done == total
-            && let Some(hook) = &inner.hook
         {
-            hook.disarm();
+            self.schedule_advance(&mut inner);
         }
         drop(inner);
         self.emit_soon();
+    }
+
+    /// The selected device's `(tested, total)`: key session for keyboards, controls otherwise.
+    fn current_progress(inner: &Inner) -> (usize, usize) {
+        inner
+            .devices
+            .selected_progress()
+            .unwrap_or_else(|| inner.session.progress())
+    }
+
+    /// What to block while testing the selected device: a mouse under test needs its input,
+    /// because a swallowed click never reaches Raw Input.
+    fn blocking_for(inner: &Inner) -> Blocking {
+        let s = &inner.settings.input;
+        let testing_mouse = inner.devices.selected().info.kind == DeviceKind::Mouse;
+        Blocking {
+            keyboard: s.block_keyboard,
+            mouse: s.block_mouse && !testing_mouse,
+            focus_passthrough: s.focus_passthrough,
+        }
+    }
+
+    /// Makes `id` the device under test with fresh progress.
+    fn begin_device(&self, inner: &mut Inner, id: &DeviceId) {
+        inner.devices.select(&id.0);
+        inner.session.reset();
+        inner.devices.reset_selected();
+        if inner.device_connected() {
+            let colors = inner
+                .session
+                .led_colors(&inner.settings.lighting, Instant::now());
+            self.send(Command::Apply(colors));
+        }
+        if let Some(hook) = &inner.hook {
+            hook.update_blocking(Self::blocking_for(inner));
+        }
+    }
+
+    /// The device under test is complete: move on after a short pause, so the result is seen.
+    fn schedule_advance(&self, inner: &mut Inner) {
+        let Some(run) = inner.run.as_mut() else {
+            return;
+        };
+        if !run.begin_advance() {
+            return;
+        }
+        let (weak, id) = (self.me.clone(), inner.test_id);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(ADVANCE_DELAY).await;
+            if let Some(app) = weak.upgrade()
+                && app.lock().test_id == id
+            {
+                app.advance(false);
+            }
+        });
+    }
+
+    /// Records the device under test and starts the next one; ends the test after the last.
+    fn advance(&self, skipped: bool) {
+        let finished = {
+            let mut inner = self.lock();
+            if inner.phase != Phase::Testing {
+                return;
+            }
+            let (done, total) = Self::current_progress(&inner);
+            let next = inner
+                .run
+                .as_mut()
+                .and_then(|run| run.finish_current(done, total, skipped).cloned());
+            match next {
+                Some(id) => {
+                    tracing::info!(device = %id.0, skipped, "run: next device");
+                    self.begin_device(&mut inner, &id);
+                    false
+                }
+                None => true,
+            }
+        };
+        if finished {
+            tracing::info!("run finished");
+            self.end_test(None);
+        }
+        self.emit();
+    }
+
+    /// Skips the device under test (counted as skipped in the results).
+    pub fn skip_device(&self) {
+        self.advance(true);
     }
 
     /// Selects the device to show and test (setup screen only).
@@ -330,12 +423,9 @@ impl App {
             if !down && inner.session.is_fading(&inner.settings.lighting, now) {
                 self.animate();
             }
-            // Every key worked: free the machine; the result stays on screen until "End test".
-            if inner.phase == Phase::Testing
-                && inner.session.is_complete()
-                && let Some(hook) = &inner.hook
-            {
-                hook.disarm();
+            let keyboard = inner.devices.selected().info.kind == DeviceKind::Keyboard;
+            if inner.phase == Phase::Testing && keyboard && inner.session.is_complete() {
+                self.schedule_advance(&mut inner);
             }
         }
         self.emit();
@@ -411,6 +501,12 @@ impl App {
             }
             inner.phase = Phase::Testing;
             inner.test_id += 1;
+            // A run goes through every listed device in order, starting with the first.
+            let run = Run::new(inner.devices.run_queue());
+            if let Some(first) = run.current().cloned() {
+                inner.devices.select(&first.0);
+            }
+            inner.run = Some(run);
             inner.session.reset();
             inner.web_combo.reset();
             inner.devices.reset_selected();
@@ -422,15 +518,8 @@ impl App {
         {
             let inner = self.lock();
             let failsafe = Duration::from_secs(u64::from(s.input.failsafe_seconds));
-            // Testing a mouse needs its input: a swallowed click never reaches Raw Input.
-            let testing_mouse = inner.devices.selected().info.kind == DeviceKind::Mouse;
             if let Some(hook) = &inner.hook {
-                let blocking = Blocking {
-                    keyboard: s.input.block_keyboard,
-                    mouse: s.input.block_mouse && !testing_mouse,
-                    focus_passthrough: s.input.focus_passthrough,
-                };
-                hook.arm(blocking, failsafe);
+                hook.arm(Self::blocking_for(&inner), failsafe);
             }
             if inner.device_connected() {
                 self.send(Command::Begin);
@@ -465,8 +554,13 @@ impl App {
             if inner.phase != Phase::Testing {
                 return;
             }
+            // Ended early (exit combo, button, failsafe): keep the partial result.
+            let (done, total) = Self::current_progress(&inner);
+            if let Some(run) = inner.run.as_mut() {
+                run.abort(done, total);
+            }
             inner.phase = Phase::Setup;
-            inner.test_id += 1; // cancels this test's failsafe timer
+            inner.test_id += 1; // cancels this test's failsafe timer and any pending advance
             if let Some(hook) = &inner.hook {
                 hook.disarm();
             }
@@ -640,6 +734,7 @@ impl App {
             selected_kind: selected.info.kind,
             hidden_count: inner.devices.hidden_count(),
             show_hidden: inner.show_hidden,
+            run: inner.run.as_ref().map(Run::view),
         }
     }
 

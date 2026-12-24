@@ -275,6 +275,27 @@ impl InputHook {
         );
     }
 
+    /// Changes what is blocked during a running test, keeping its failsafe deadline (a run over
+    /// several devices must not extend it). No effect when not armed.
+    pub fn update_blocking(&self, blocking: Blocking) {
+        if !SHARED.armed.load(Ordering::SeqCst) {
+            return;
+        }
+        SHARED
+            .block_keyboard
+            .store(blocking.keyboard, Ordering::SeqCst);
+        SHARED.block_mouse.store(blocking.mouse, Ordering::SeqCst);
+        SHARED
+            .focus_passthrough
+            .store(blocking.focus_passthrough, Ordering::SeqCst);
+        self.inner.blocking_changed();
+        tracing::info!(
+            keyboard = blocking.keyboard,
+            mouse = blocking.mouse,
+            "input blocking updated"
+        );
+    }
+
     /// Ends a test: back to observing only.
     pub fn disarm(&self) {
         SHARED.disarm();
