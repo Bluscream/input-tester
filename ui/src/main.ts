@@ -458,6 +458,26 @@ for (const [id, cmd] of [["start", "start_test"], ["stop", "stop_test"], ["reset
   el(id).addEventListener("click", () => { invoke(cmd).catch(console.error); });
 }
 
+// ---- settings dialog ----
+
+const settingsDialog = el<HTMLDialogElement>("settings-dialog");
+el("open-settings").addEventListener("click", () => {
+  // Show the stored values, not half-edited ones from a previous opening.
+  formDirty = false;
+  if (current) fillForm(current.settings);
+  el("save-msg").textContent = "";
+  settingsDialog.showModal();
+});
+el("settings-close").addEventListener("click", () => settingsDialog.close());
+// A click on the backdrop closes it. Backdrop clicks also target the dialog element, as do
+// clicks on its padding, so compare the position with the dialog's box.
+settingsDialog.addEventListener("click", (ev) => {
+  if (ev.target !== settingsDialog) return;
+  const r = settingsDialog.getBoundingClientRect();
+  const inside = ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom;
+  if (!inside) settingsDialog.close();
+});
+
 el("show-hidden").addEventListener("click", () => {
   invoke("show_hidden", { show: !(current?.showHidden ?? false) }).catch(console.error);
 });

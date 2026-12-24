@@ -199,8 +199,15 @@ body[data-phase="testing"] .workspace { grid-template-columns: 1fr; }
 .run-summary li.partial { color: #b45309; }
 .run-summary li.skipped { color: var(--muted); }
 #run-step { font-weight: 600; color: var(--held); }
-.settings { margin-top: 16px; }
-.settings h2 { font-size: 15px; margin: 0 0 8px; }
+dialog.settings {
+  width: min(1100px, calc(100vw - 32px)); max-height: calc(100vh - 48px);
+  padding: 16px 20px 20px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--bg); color: var(--text); overflow: auto;
+}
+dialog.settings::backdrop { background: rgb(0 0 0 / 0.55); }
+.dialog-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.dialog-head h2 { font-size: 17px; margin: 0; }
+button.icon { padding: 2px 10px; font-size: 16px; }
 #settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
 fieldset { border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; background: var(--panel); margin: 0; }
 legend { font-weight: 600; padding: 0 4px; }
