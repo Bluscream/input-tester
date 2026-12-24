@@ -4,7 +4,7 @@ const OPENRGB: Dependency = Dependency {
     name: "OpenRGB",
     probes: &[Probe::Custom(|| false)],
     packages: &[
-        (Manager::Winget, "CalcProgrammer1.OpenRGB"),
+        (Manager::Winget, "OpenRGB.OpenRGB"),
         (Manager::Flatpak, "org.openrgb.OpenRGB"),
         (Manager::Apt, "openrgb"),
         (Manager::Dnf, "openrgb"),
@@ -30,7 +30,7 @@ fn windows_offers_only_windows_managers_it_has_packages_for() {
     assert!(!plans[0].needs_elevation);
     assert_eq!(
         plans[0].argv[..5],
-        ["winget", "install", "-e", "--id", "CalcProgrammer1.OpenRGB"]
+        ["winget", "install", "-e", "--id", "OpenRGB.OpenRGB"]
     );
 }
 
