@@ -1,8 +1,11 @@
 // Device drawings: an Xbox-layout gamepad, a racing wheel with pedals, and a flight stick.
 // Each drawing is built once per container and then only updated (snapshots arrive at ~60 Hz).
+/** Segments an axis range is split into (must match `AXIS_BINS` in the core crate). */
+export const AXIS_BINS = 32;
 const NS = "http://www.w3.org/2000/svg";
-function axisTested(a) {
-    return !!a && a.maxSeen >= 0.9 && (!a.bipolar || a.minSeen <= -0.9);
+export function axisTested(a) {
+    // Every segment reached once: a full working sweep (same rule as the core crate).
+    return !!a && a.coverage >>> 0 === 0xffffffff;
 }
 function setState(el, b) {
     el.classList.toggle("pressed", b?.pressed === true);

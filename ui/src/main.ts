@@ -1,7 +1,7 @@
 // UI for Input Tester. Renders the backend's `snapshot` events; never holds state
 // of its own beyond the last snapshot.
 
-import { padStyle, renderGamepad, renderJoystick, renderMouse, renderWheel } from "./visuals.js";
+import { AXIS_BINS, axisTested, padStyle, renderGamepad, renderJoystick, renderMouse, renderWheel } from "./visuals.js";
 
 type Rgb = string; // "#rrggbb"
 
@@ -24,8 +24,8 @@ type DeviceStatus =
 
 type DeviceKind = "keyboard" | "mouse" | "gamepad" | "wheel" | "joystick" | "other";
 
-interface ButtonState { pressed: boolean; value: number; tested: boolean }
-interface AxisState { value: number; minSeen: number; maxSeen: number; bipolar: boolean }
+interface ButtonState { pressed: boolean; value: number; tested: boolean; travel: AxisState | null }
+interface AxisState { value: number; minSeen: number; maxSeen: number; bipolar: boolean; coverage: number }
 
 interface DeviceView {
   info: { id: string; kind: DeviceKind; name: string; backend: string; vendorId: number | null; productId: number | null };
@@ -229,6 +229,12 @@ function renderDeviceList(s: Snapshot): void {
   }
 }
 
+function countBits(n: number): number {
+  let c = 0;
+  for (let v = n >>> 0; v; v >>>= 1) c += v & 1;
+  return c;
+}
+
 function renderVisual(d: DeviceView): void {
   const box = el("device-visual");
   const draw: ((c: HTMLElement, v: DeviceView) => void) | undefined = {
@@ -261,7 +267,10 @@ function renderDevicePanel(d: DeviceView): void {
     const st = d.buttons[n];
     const chip = document.createElement("div");
     chip.className = "btn-chip";
-    chip.textContent = n;
+    // Analog buttons (triggers) show how much of their travel has been covered so far.
+    const travel = st?.travel;
+    const pct = travel ? Math.round((countBits(travel.coverage >>> 0) / AXIS_BINS) * 100) : null;
+    chip.textContent = pct !== null && !st?.tested ? `${n} ${pct}%` : n;
     chip.classList.toggle("pressed", st?.pressed === true);
     chip.classList.toggle("tested", st?.tested === true);
     return chip;
@@ -277,21 +286,26 @@ function renderDevicePanel(d: DeviceView): void {
     if (!a) return wrap;
     // Map −1…1 (bipolar) or 0…1 onto 0…100 % of the track.
     const pos = (v: number): number => (a.bipolar ? (v + 1) / 2 : Math.max(v, 0)) * 100;
-    const tested = a.maxSeen >= 0.9 && (!a.bipolar || a.minSeen <= -0.9);
-    wrap.classList.toggle("tested", tested);
+    wrap.classList.toggle("tested", axisTested(a));
+    const reached = countBits(a.coverage >>> 0);
     const label = document.createElement("div");
     label.className = "name";
-    label.textContent = `${n}  ${a.value.toFixed(2)}`;
+    label.textContent = `${n}  ${a.value.toFixed(2)}  ·  ${Math.round((reached / AXIS_BINS) * 100)}% covered`;
     const track = document.createElement("div");
     track.className = "track";
-    const seen = document.createElement("div");
-    seen.className = "seen";
-    seen.style.left = `${pos(a.minSeen)}%`;
-    seen.style.width = `${Math.max(pos(a.maxSeen) - pos(a.minSeen), 0)}%`;
+    // One segment per coverage bin, lit once reached; a gap is a part never reached.
+    for (let i = 0; i < AXIS_BINS; i++) {
+      if (!((a.coverage >>> i) & 1)) continue;
+      const seg = document.createElement("div");
+      seg.className = "seen";
+      seg.style.left = `${(i / AXIS_BINS) * 100}%`;
+      seg.style.width = `${100 / AXIS_BINS}%`;
+      track.append(seg);
+    }
     const val = document.createElement("div");
     val.className = "val";
     val.style.left = `${pos(a.value)}%`;
-    track.append(seen, val);
+    track.append(val);
     wrap.append(label, track);
     return wrap;
   }));

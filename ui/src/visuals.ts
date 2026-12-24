@@ -2,13 +2,17 @@
 // Each drawing is built once per container and then only updated (snapshots arrive at ~60 Hz).
 
 export interface ButtonState { pressed: boolean; value: number; tested: boolean }
-export interface AxisState { value: number; minSeen: number; maxSeen: number; bipolar: boolean }
+export interface AxisState { value: number; minSeen: number; maxSeen: number; bipolar: boolean; coverage: number }
+
+/** Segments an axis range is split into (must match `AXIS_BINS` in the core crate). */
+export const AXIS_BINS = 32;
 export interface ControlsView { buttons: Record<string, ButtonState>; axes: Record<string, AxisState> }
 
 const NS = "http://www.w3.org/2000/svg";
 
-function axisTested(a: AxisState | undefined): boolean {
-  return !!a && a.maxSeen >= 0.9 && (!a.bipolar || a.minSeen <= -0.9);
+export function axisTested(a: AxisState | undefined): boolean {
+  // Every segment reached once: a full working sweep (same rule as the core crate).
+  return !!a && a.coverage >>> 0 === 0xffffffff;
 }
 
 function setState(el: Element, b: ButtonState | undefined): void {

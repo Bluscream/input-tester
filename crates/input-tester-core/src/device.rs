@@ -182,6 +182,53 @@ pub struct ButtonState {
     pub pressed: bool,
     pub value: f32,
     pub tested: bool,
+    /// For analog buttons (e.g. Xbox triggers): how much of the 0…1 travel has been reached.
+    /// `None` until the button reports an in-between value.
+    pub travel: Option<AxisState>,
+    #[serde(skip)]
+    ever_pressed: bool,
+}
+
+impl ButtonState {
+    fn new() -> Self {
+        Self {
+            pressed: false,
+            value: 0.0,
+            tested: false,
+            travel: None,
+            ever_pressed: false,
+        }
+    }
+
+    /// A digital button is tested once pressed; an analog one also needs its full travel
+    /// covered, like an axis (a press alone would hide a dead zone in the middle).
+    fn update(&mut self, pressed: bool, value: f32) {
+        let value = if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.pressed = pressed;
+        self.value = value;
+        self.ever_pressed |= pressed;
+        if self.travel.is_none() && value > 0.01 && value < 0.99 {
+            self.travel = Some(AxisState::at_rest(false));
+        }
+        if let Some(t) = self.travel.as_mut() {
+            t.record(value);
+            t.value = value;
+        }
+        self.tested = self.ever_pressed && self.travel.as_ref().is_none_or(AxisState::is_tested);
+    }
+
+    fn reset(&mut self) {
+        self.tested = false;
+        self.ever_pressed = false;
+        if let Some(t) = self.travel.as_mut() {
+            t.coverage = 0;
+            t.last_bin = None;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -192,25 +239,67 @@ pub struct AxisState {
     pub max_seen: f32,
     /// Runs −1…1 (a stick) rather than 0…1 (a trigger or pedal).
     pub bipolar: bool,
+    /// Which of the [`AXIS_BINS`] equal segments of the range have been reached (bit per bin,
+    /// lowest value first).
+    pub coverage: u32,
+    /// The bin of the previous reading, to bridge small gaps between samples.
+    #[serde(skip)]
+    last_bin: Option<u32>,
 }
 
-impl AxisState {
-    /// An axis counts as tested once it has swept most of its range.
-    const FULL_SWEEP: f32 = 0.9;
+/// How many segments an axis range is split into for coverage.
+pub const AXIS_BINS: u32 = 32;
+/// Readings this many bins apart (or closer) count as passing through the bins between: a
+/// device reports only so often. Bigger jumps leave a gap, so a dead spot shows up.
+const MAX_BRIDGE: u32 = 2;
 
+impl AxisState {
     fn at_rest(bipolar: bool) -> Self {
         Self {
             value: 0.0,
             min_seen: 0.0,
             max_seen: 0.0,
             bipolar,
+            coverage: 0,
+            last_bin: None,
         }
     }
 
-    /// Sticks need both ends; triggers and pedals only need to reach the top.
+    fn bin(&self, value: f32) -> u32 {
+        let (lo, hi) = if self.bipolar {
+            (-1.0, 1.0)
+        } else {
+            (0.0, 1.0)
+        };
+        let t = ((value - lo) / (hi - lo)).clamp(0.0, 1.0);
+        // t is within 0..=1, so the product is within 0..=AXIS_BINS.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let b = (t * AXIS_BINS as f32) as u32;
+        b.min(AXIS_BINS - 1)
+    }
+
+    /// Marks the bin of `value` (and bridged bins since the previous reading) as reached.
+    fn record(&mut self, value: f32) {
+        let bin = self.bin(value);
+        let (from, to) = match self.last_bin {
+            Some(prev) if prev.abs_diff(bin) <= MAX_BRIDGE => (prev.min(bin), prev.max(bin)),
+            _ => (bin, bin),
+        };
+        for b in from..=to {
+            self.coverage |= 1 << b;
+        }
+        self.last_bin = Some(bin);
+    }
+
+    /// Tested once every segment of the range has been reached — a full working sweep from
+    /// minimum to maximum (sticks −1…1, triggers and pedals 0…1).
     #[must_use]
     pub fn is_tested(&self) -> bool {
-        self.max_seen >= Self::FULL_SWEEP && (!self.bipolar || self.min_seen <= -Self::FULL_SWEEP)
+        self.coverage == u32::MAX
     }
 }
 
@@ -230,11 +319,7 @@ impl DeviceState {
     /// A device with its known controls pre-listed (so progress has a fixed total).
     #[must_use]
     pub fn new(info: DeviceInfo, buttons: &[&str], axes: &[&str]) -> Self {
-        let button = || ButtonState {
-            pressed: false,
-            value: 0.0,
-            tested: false,
-        };
+        let button = ButtonState::new;
         // Pre-listed axes are the known two-way sticks.
         let stick = || AxisState::at_rest(true);
         Self {
@@ -254,11 +339,9 @@ impl DeviceState {
     pub fn update(&mut self, info: DeviceInfo, buttons: &[&str], axes: &[&str]) {
         self.info = info;
         for b in buttons {
-            self.buttons.entry((*b).to_owned()).or_insert(ButtonState {
-                pressed: false,
-                value: 0.0,
-                tested: false,
-            });
+            self.buttons
+                .entry((*b).to_owned())
+                .or_insert_with(ButtonState::new);
         }
         for a in axes {
             self.axes
@@ -275,14 +358,10 @@ impl DeviceState {
                 pressed,
                 value,
             } => {
-                let b = self.buttons.entry(name).or_insert(ButtonState {
-                    pressed: false,
-                    value: 0.0,
-                    tested: false,
-                });
-                b.pressed = pressed;
-                b.value = value;
-                b.tested |= pressed;
+                self.buttons
+                    .entry(name)
+                    .or_insert_with(ButtonState::new)
+                    .update(pressed, value);
             }
             ControlEvent::Axis { name, value } => {
                 let value = if value.is_finite() {
@@ -291,7 +370,13 @@ impl DeviceState {
                     0.0
                 };
                 let a = self.axes.entry(name).or_insert(AxisState::at_rest(false));
-                a.bipolar |= value < -0.05;
+                if !a.bipolar && value < -0.05 {
+                    // It turned out to be a stick: the bins mean something else now.
+                    a.bipolar = true;
+                    a.coverage = 0;
+                    a.last_bin = None;
+                }
+                a.record(value);
                 a.value = value;
                 a.min_seen = a.min_seen.min(value);
                 a.max_seen = a.max_seen.max(value);
@@ -321,11 +406,13 @@ impl DeviceState {
     /// Clears test progress, keeping the control list.
     pub fn reset(&mut self) {
         for b in self.buttons.values_mut() {
-            b.tested = false;
+            b.reset();
         }
         for a in self.axes.values_mut() {
             a.min_seen = a.value;
             a.max_seen = a.value;
+            a.coverage = 0;
+            a.last_bin = None;
         }
         self.motion = (0, 0);
         self.scroll = (0, 0);
@@ -467,18 +554,82 @@ mod tests {
             value: 0.0,
         });
         assert!(d.buttons["South"].tested && !d.buttons["South"].pressed);
-        d.apply(ControlEvent::Axis {
-            name: "LeftStickX".into(),
-            value: 0.95,
-        });
-        assert_eq!(d.progress(), (1, 2), "a stick needs both directions");
-        d.apply(ControlEvent::Axis {
-            name: "LeftStickX".into(),
-            value: -1.0,
-        });
+        // Jumping straight to the ends is not a working sweep.
+        axis(&mut d, "LeftStickX", &[0.95, -1.0]);
+        assert_eq!(d.progress(), (1, 2), "the ends alone do not count");
+        sweep(&mut d, "LeftStickX", -1.0, 1.0);
         assert_eq!(d.progress(), (2, 2));
         d.reset();
         assert_eq!(d.progress(), (0, 2));
+    }
+
+    fn axis(d: &mut DeviceState, name: &str, values: &[f32]) {
+        for v in values {
+            d.apply(ControlEvent::Axis {
+                name: name.into(),
+                value: *v,
+            });
+        }
+    }
+
+    /// A slow sweep: one reading per 1/64 of the range, like a hand moving a stick.
+    fn sweep(d: &mut DeviceState, name: &str, from: f32, to: f32) {
+        let steps = 64;
+        let values: Vec<f32> = (0..=steps)
+            .map(|i| from + (to - from) * f32::from(u8::try_from(i).unwrap_or(0)) / 64.0)
+            .collect();
+        axis(d, name, &values);
+    }
+
+    #[test]
+    fn a_dead_spot_keeps_an_axis_untested() {
+        let mut d = DeviceState::new(info(DeviceKind::Wheel), &[], &[]);
+        // Sweep 0…1 but skip 0.4…0.6 (the pedal reports nothing there).
+        sweep(&mut d, "Throttle", 0.0, 0.4);
+        axis(&mut d, "Throttle", &[0.6]);
+        sweep(&mut d, "Throttle", 0.6, 1.0);
+        let a = &d.axes["Throttle"];
+        assert!(!a.is_tested(), "coverage {:032b}", a.coverage);
+        sweep(&mut d, "Throttle", 0.3, 0.7);
+        assert!(d.axes["Throttle"].is_tested());
+    }
+
+    #[test]
+    fn analog_buttons_need_their_full_travel() {
+        let mut d = DeviceState::new(info(DeviceKind::Gamepad), &["RightTrigger2"], &[]);
+        let pull = |d: &mut DeviceState, v: f32| {
+            d.apply(ControlEvent::Button {
+                name: "RightTrigger2".into(),
+                pressed: v > 0.5,
+                value: v,
+            });
+        };
+        // Jump to fully pressed via one in-between reading: pressed, but not a sweep.
+        pull(&mut d, 0.3);
+        pull(&mut d, 1.0);
+        assert!(!d.buttons["RightTrigger2"].tested);
+        for i in 0..=64u8 {
+            pull(&mut d, f32::from(i) / 64.0);
+        }
+        assert!(d.buttons["RightTrigger2"].tested);
+        // A digital button is tested by a single press.
+        d.apply(ControlEvent::Button {
+            name: "South".into(),
+            pressed: true,
+            value: 1.0,
+        });
+        assert!(d.buttons["South"].tested);
+    }
+
+    #[test]
+    fn small_gaps_between_readings_are_bridged() {
+        let mut d = DeviceState::new(info(DeviceKind::Wheel), &[], &[]);
+        // Readings two bins apart (1/16 of a 0…1 range) still cover everything between.
+        let values: Vec<f32> = (0..=16)
+            .map(|i| f32::from(u8::try_from(i).unwrap_or(0)) / 16.0)
+            .collect();
+        axis(&mut d, "Brake", &values);
+        assert!(d.axes["Brake"].is_tested());
     }
 
     #[test]
@@ -496,9 +647,11 @@ mod tests {
         assert!((d.axes["Throttle"].value - 1.0).abs() < f32::EPSILON);
         assert_eq!(
             d.progress(),
-            (2, 2),
-            "a 0…1 axis at the top counts as swept"
+            (1, 2),
+            "reaching the top alone is not a sweep"
         );
+        sweep(&mut d, "Throttle", 0.0, 1.0);
+        assert_eq!(d.progress(), (2, 2), "a full 0…1 sweep is");
     }
 
     #[test]
