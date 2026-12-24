@@ -1,6 +1,8 @@
 // UI for Input Tester. Renders the backend's `snapshot` events; never holds state
 // of its own beyond the last snapshot.
 
+import { renderGamepad, renderJoystick, renderWheel } from "./visuals.js";
+
 type Rgb = string; // "#rrggbb"
 
 interface KeyView {
@@ -152,33 +154,62 @@ function hex4(n: number | null): string {
   return n === null ? "????" : n.toString(16).toUpperCase().padStart(4, "0");
 }
 
+interface DeviceRow { li: HTMLLIElement; button: HTMLButtonElement; icon: HTMLSpanElement; name: HTMLSpanElement; prog: HTMLSpanElement; sub: HTMLSpanElement }
+const deviceRows = new Map<string, DeviceRow>();
+
+function deviceRow(id: string): DeviceRow {
+  const existing = deviceRows.get(id);
+  if (existing) return existing;
+  const li = document.createElement("li");
+  const button = document.createElement("button");
+  button.type = "button";
+  const span = (cls: string): HTMLSpanElement => {
+    const s = document.createElement("span");
+    s.className = cls;
+    return s;
+  };
+  const row = { li, button, icon: span("dev-icon"), name: span("dev-name"), prog: span("dev-progress"), sub: span("dev-sub") };
+  button.append(row.icon, row.name, row.prog, row.sub);
+  button.addEventListener("click", () => { invoke("select_device", { id }).catch(console.error); });
+  li.append(button);
+  deviceRows.set(id, row);
+  return row;
+}
+
+/// Updates rows in place: snapshots arrive many times a second, and replacing the element under
+/// the pointer between press and release swallows the click.
 function renderDeviceList(s: Snapshot): void {
   const list = el<HTMLUListElement>("device-list");
-  list.replaceChildren(...s.devices.map((d) => {
-    const li = document.createElement("li");
-    const b = document.createElement("button");
-    b.type = "button";
-    b.setAttribute("aria-current", String(d.info.id === s.selected));
-    b.title = `${d.info.name}\n${d.info.backend} · ${hex4(d.info.vendorId)}:${hex4(d.info.productId)}`;
-    const icon = document.createElement("span");
-    icon.textContent = KIND_ICON[d.info.kind];
-    const name = document.createElement("span");
-    name.className = "dev-name";
-    name.textContent = d.info.name;
-    const prog = document.createElement("span");
-    prog.className = "dev-progress";
-    prog.textContent = d.info.kind === "keyboard" ? "" : `${d.done}/${d.total}`;
-    const sub = document.createElement("span");
-    sub.className = "dev-sub";
-    sub.textContent = `${d.info.kind} · ${d.info.backend}`;
-    b.append(icon, name, prog, sub);
-    b.addEventListener("click", () => { invoke("select_device", { id: d.info.id }).catch(console.error); });
-    li.append(b);
-    return li;
-  }));
+  const seen = new Set<string>();
+  s.devices.forEach((d, i) => {
+    seen.add(d.info.id);
+    const r = deviceRow(d.info.id);
+    r.button.setAttribute("aria-current", String(d.info.id === s.selected));
+    r.button.title = `${d.info.name}\n${d.info.backend} · ${hex4(d.info.vendorId)}:${hex4(d.info.productId)}`;
+    r.icon.textContent = KIND_ICON[d.info.kind];
+    r.name.textContent = d.info.name;
+    r.prog.textContent = d.info.kind === "keyboard" ? "" : `${d.done}/${d.total}`;
+    r.sub.textContent = `${d.info.kind} · ${d.info.backend}`;
+    if (list.children[i] !== r.li) list.insertBefore(r.li, list.children[i] ?? null);
+  });
+  for (const [id, r] of deviceRows) {
+    if (!seen.has(id)) {
+      r.li.remove();
+      deviceRows.delete(id);
+    }
+  }
+}
+
+function renderVisual(d: DeviceView): void {
+  const box = el("device-visual");
+  const draw = { gamepad: renderGamepad, wheel: renderWheel, joystick: renderJoystick }[d.info.kind as "gamepad" | "wheel" | "joystick"] as
+    ((c: HTMLElement, v: DeviceView) => void) | undefined;
+  box.hidden = !draw;
+  if (draw) draw(box, d);
 }
 
 function renderDevicePanel(d: DeviceView): void {
+  renderVisual(d);
   const stats = el("mouse-stats");
   stats.hidden = d.info.kind !== "mouse";
   if (d.info.kind === "mouse") {

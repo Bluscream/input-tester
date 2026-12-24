@@ -18,7 +18,7 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{
         CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG,
         PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-        WM_QUIT,
+        WM_APP, WM_QUIT,
     },
 };
 
@@ -57,6 +57,12 @@ impl Hook {
     #[expect(clippy::unused_self, reason = "same signature as the other backends")]
     pub(crate) fn blocking_changed(&self) {}
 
+    /// Moves the hooks back to the front of the system hook chain.
+    pub(crate) fn reinstall(&self) {
+        // SAFETY: posting a message to a thread id has no memory-safety preconditions.
+        unsafe { PostThreadMessageW(self.thread_id, WM_APP_REINSTALL, 0, 0) };
+    }
+
     pub(crate) fn stop(&mut self) {
         // SAFETY: posting a message to a thread id has no memory-safety preconditions; a stale
         // id merely fails, which is fine during shutdown.
@@ -69,15 +75,19 @@ impl Hook {
     }
 }
 
-/// Hook thread body: install both hooks, pump messages until `WM_QUIT`, uninstall.
-fn run(ready: &mpsc::Sender<Result<u32, InputError>>) {
+/// Thread message asking the hook thread to reinstall both hooks.
+const WM_APP_REINSTALL: u32 = WM_APP + 1;
+
+type Hooks = (*mut core::ffi::c_void, *mut core::ffi::c_void);
+
+/// Installs both hooks on the calling thread; on failure nothing stays installed.
+fn install() -> Result<Hooks, std::io::Error> {
     // SAFETY: plain FFI calls with valid arguments. A null module name returns this process's
     // module handle; the hook procedures are `extern "system"` functions with the exact
     // `HOOKPROC` signature and live for the whole program.
-    let (thread_id, keyboard, mouse) = unsafe {
+    let (keyboard, mouse) = unsafe {
         let module = GetModuleHandleW(ptr::null());
         (
-            GetCurrentThreadId(),
             SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0),
             SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0),
         )
@@ -85,17 +95,47 @@ fn run(ready: &mpsc::Sender<Result<u32, InputError>>) {
     if keyboard.is_null() || mouse.is_null() {
         let err = std::io::Error::last_os_error();
         unhook(keyboard, mouse);
-        // The starter is waiting on this channel; if it is gone there is nobody to tell.
-        let _ = ready.send(Err(InputError::Install(err.to_string())));
-        return;
+        return Err(err);
     }
+    Ok((keyboard, mouse))
+}
+
+/// Hook thread body: install both hooks, pump messages until `WM_QUIT`, uninstall.
+///
+/// Low-level hooks run newest first, and a hook that swallows a key never passes it on. The
+/// hook was observed to stop receiving keys while the app's own `WebView2` window had focus
+/// (most likely a hook the web view installs in front of ours); a reinstall, requested on
+/// focus, puts ours back in front.
+fn run(ready: &mpsc::Sender<Result<u32, InputError>>) {
+    // SAFETY: no preconditions.
+    let thread_id = unsafe { GetCurrentThreadId() };
+    let mut hooks = match install() {
+        Ok(h) => h,
+        Err(e) => {
+            // The starter is waiting on this channel; if it is gone there is nobody to tell.
+            let _ = ready.send(Err(InputError::Install(e.to_string())));
+            return;
+        }
+    };
     let _ = ready.send(Ok(thread_id));
 
     // SAFETY: `MSG` is plain data, so all-zero is valid; GetMessageW fills it in.
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     // SAFETY: `msg` is a valid, writable MSG for the duration of each call.
-    while unsafe { GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) } > 0 {}
-    unhook(keyboard, mouse);
+    while unsafe { GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) } > 0 {
+        if msg.message == WM_APP_REINSTALL {
+            // Install the new pair before removing the old one, so no key slips through.
+            match install() {
+                Ok(new) => {
+                    unhook(hooks.0, hooks.1);
+                    hooks = new;
+                    tracing::debug!("input hooks reinstalled");
+                }
+                Err(e) => tracing::warn!("reinstalling input hooks failed: {e}"),
+            }
+        }
+    }
+    unhook(hooks.0, hooks.1);
 }
 
 fn unhook(keyboard: *mut core::ffi::c_void, mouse: *mut core::ffi::c_void) {

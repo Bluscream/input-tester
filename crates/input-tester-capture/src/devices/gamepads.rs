@@ -76,6 +76,12 @@ fn added(pad: &Gamepad<'_>) -> DeviceEvent {
     }
 }
 
+/// On Windows, gilrs gives `XInput`-capable pads an all-zero UUID (`RawGameController` devices
+/// get a real one). Those pads are read through `XInput` instead, so they are skipped here.
+fn handled_elsewhere(pad: &Gamepad<'_>) -> bool {
+    cfg!(windows) && pad.uuid() == [0; 16]
+}
+
 fn button_name(button: Button, code: Code) -> String {
     match button {
         Button::Unknown => format!("Button {}", code.into_u32()),
@@ -100,7 +106,7 @@ fn run(sink: &Sender<DeviceEvent>, stop: &AtomicBool) {
     };
     tracing::info!("controller monitor started (gilrs)");
     for (_, pad) in gilrs.gamepads() {
-        if sink.send(added(&pad)).is_err() {
+        if !handled_elsewhere(&pad) && sink.send(added(&pad)).is_err() {
             return;
         }
     }
@@ -108,6 +114,9 @@ fn run(sink: &Sender<DeviceEvent>, stop: &AtomicBool) {
         let Some(ev) = gilrs.next_event_blocking(Some(WAIT)) else {
             continue;
         };
+        if handled_elsewhere(&gilrs.gamepad(ev.id)) {
+            continue;
+        }
         let id = id_of(ev.id);
         let out = match ev.event {
             EventType::Connected => added(&gilrs.gamepad(ev.id)),

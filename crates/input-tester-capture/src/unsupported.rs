@@ -15,5 +15,8 @@ impl Hook {
     pub(crate) fn blocking_changed(&self) {}
 
     #[expect(clippy::unused_self, reason = "same signature as the real backends")]
+    pub(crate) fn reinstall(&self) {}
+
+    #[expect(clippy::unused_self, reason = "same signature as the real backends")]
     pub(crate) fn stop(&mut self) {}
 }

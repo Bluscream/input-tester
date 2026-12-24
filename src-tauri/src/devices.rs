@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use input_tester_capture::devices::DeviceEvent;
-use input_tester_core::device::{DeviceId, DeviceInfo, DeviceKind, DeviceState};
+use input_tester_core::device::{ControlEvent, DeviceId, DeviceInfo, DeviceKind, DeviceState};
 use serde::Serialize;
 
 /// Key presses come from the keyboard hook, which cannot tell keyboards apart while blocking;
@@ -56,12 +56,20 @@ impl Devices {
                 axes,
             } => {
                 tracing::info!(id = %info.id.0, kind = ?info.kind, name = %info.name, "device added");
-                let id = info.id.clone();
-                // Re-announcements (Raw Input lists present devices twice) keep their progress.
-                self.map
-                    .entry(id)
-                    .or_insert_with(|| DeviceState::new(info, &buttons, &axes));
-                true
+                // Re-announcements (another interface of the same device, or Raw Input listing
+                // present devices again) update the entry and keep its progress.
+                match self.map.get_mut(&info.id) {
+                    Some(dev) if dev.info == info => false,
+                    Some(dev) => {
+                        dev.update(info, &buttons, &axes);
+                        true
+                    }
+                    None => {
+                        let id = info.id.clone();
+                        self.map.insert(id, DeviceState::new(info, &buttons, &axes));
+                        true
+                    }
+                }
             }
             DeviceEvent::Removed(id) => {
                 tracing::info!(id = %id.0, "device removed");
@@ -71,6 +79,12 @@ impl Devices {
                 self.map.remove(&id).is_some()
             }
             DeviceEvent::Input(id, input) => match self.map.get_mut(&id) {
+                // Mouse motion is far too frequent to log; everything else is useful.
+                Some(dev) if !matches!(input, ControlEvent::Motion { .. }) => {
+                    tracing::debug!(id = %id.0, ?input, "device input");
+                    dev.apply(input);
+                    true
+                }
                 Some(dev) => {
                     dev.apply(input);
                     true

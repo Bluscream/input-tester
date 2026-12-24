@@ -2,14 +2,16 @@
 //! hook: mice, gamepads, wheels, joysticks — plus a list of the keyboards themselves.
 //!
 //! Sources:
-//! - Controllers on every platform: `gilrs` (Windows: Windows.Gaming.Input, which covers Xbox
-//!   pads and, through its raw-controller path, DirectInput-style HID wheels and joysticks;
-//!   Linux: evdev).
+//! - Controllers on every platform: `gilrs` (Windows: Windows.Gaming.Input for DirectInput-style
+//!   HID wheels and joysticks; Linux: evdev).
+//! - Windows Xbox pads: `XInput` (Windows.Gaming.Input delivered no readings for them).
 //! - Windows keyboards and mice: Raw Input (device list, hotplug, per-mouse events).
 
 mod gamepads;
 #[cfg(windows)]
 mod raw_input;
+#[cfg(windows)]
+mod xinput;
 
 use std::sync::mpsc::Sender;
 
@@ -32,6 +34,8 @@ pub struct DeviceMonitor {
     _gamepads: gamepads::Monitor,
     #[cfg(windows)]
     _raw: Option<raw_input::Monitor>,
+    #[cfg(windows)]
+    _xinput: xinput::Monitor,
 }
 
 impl DeviceMonitor {
@@ -45,6 +49,8 @@ impl DeviceMonitor {
             _raw: raw_input::Monitor::start(sink.clone())
                 .inspect_err(|e| tracing::warn!("raw input unavailable: {e}"))
                 .ok(),
+            #[cfg(windows)]
+            _xinput: xinput::Monitor::start(sink.clone()),
         }
     }
 }

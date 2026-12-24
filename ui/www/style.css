@@ -140,6 +140,28 @@ body[data-phase="testing"] .workspace { grid-template-columns: 1fr; }
 .axis.tested .name::after { content: " ✓"; color: var(--accent); }
 .stats { display: flex; gap: 18px; font-variant-numeric: tabular-nums; margin-bottom: 4px; }
 .stats b { font-weight: 600; }
+/* device drawings */
+.device-visual { display: flex; justify-content: center; margin: 6px 0 4px; }
+.visual { width: min(100%, 640px); height: auto; overflow: visible; }
+.visual text { font: 600 16px "Segoe UI", system-ui, sans-serif; text-anchor: middle; fill: var(--text); pointer-events: none; }
+.visual .lbl { font-size: 12px; fill: var(--muted); }
+.visual .body { fill: var(--panel); stroke: var(--line); stroke-width: 3; }
+.visual .btn, .visual .frame, .visual .well, .visual .tyre, .visual .inner {
+  fill: var(--bg); stroke: var(--line); stroke-width: 2; transition: fill 60ms, stroke 60ms;
+}
+.visual .btn.tested, .visual .trigger.tested .frame { stroke: var(--accent); stroke-width: 3; }
+.visual .btn.pressed { fill: var(--held); stroke: var(--held); }
+.visual .btn.absent, .visual .absent .frame { opacity: 0.25; stroke-dasharray: 4 3; }
+.visual .face .a.tested { stroke: #22c55e; } .visual .face .b.tested { stroke: #ef4444; }
+.visual .face .x.tested { stroke: #3b82f6; } .visual .face .y.tested { stroke: #eab308; }
+.visual .fill { fill: var(--held); opacity: 0.8; }
+.visual .trigger.tested .fill { fill: var(--accent); }
+.visual .stick.swept .well, .visual .rim.swept .tyre, .visual .pedal.swept .frame { stroke: var(--accent); stroke-width: 3; }
+.visual .stick .thumb .btn { fill: color-mix(in srgb, var(--panel) 70%, var(--text)); }
+.visual .spoke, .visual .hub { fill: color-mix(in srgb, var(--panel) 60%, var(--text)); }
+.visual .mark { fill: var(--held); }
+.visual .grid { stroke: var(--line); stroke-dasharray: 4 4; }
+.visual.joystick .thumb { fill: var(--held); }
 .settings { margin-top: 16px; }
 .settings h2 { font-size: 15px; margin: 0 0 8px; }
 #settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }

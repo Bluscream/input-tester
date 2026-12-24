@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="t">
+  <title id="t">Input Tester logo</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b1f27"/>
+      <stop offset="1" stop-color="#0b0d11"/>
+    </linearGradient>
+    <linearGradient id="ok" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4ade80"/>
+      <stop offset="1" stop-color="#16a34a"/>
+    </linearGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="6" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+  <rect x="6" y="6" width="244" height="244" rx="50" fill="none" stroke="#2b3240" stroke-width="2"/>
+  <!-- keycaps: tested (green) and untested (dim white) -->
+  <g transform="translate(40 52)">
+    <rect x="0"   y="0"  width="48" height="48" rx="10" fill="url(#ok)" filter="url(#glow)"/>
+    <rect x="62"  y="0"  width="48" height="48" rx="10" fill="#e5e7eb" opacity=".16"/>
+    <rect x="124" y="0"  width="48" height="48" rx="10" fill="url(#ok)" filter="url(#glow)"/>
+    <rect x="0"   y="62" width="48" height="48" rx="10" fill="#e5e7eb" opacity=".16"/>
+    <rect x="62"  y="62" width="48" height="48" rx="10" fill="url(#ok)" filter="url(#glow)"/>
+    <rect x="124" y="62" width="48" height="48" rx="10" fill="#e5e7eb" opacity=".16"/>
+    <!-- spacebar held: outlined -->
+    <rect x="0" y="124" width="172" height="28" rx="10" fill="#38bdf8" opacity=".25"/>
+    <rect x="0" y="124" width="172" height="28" rx="10" fill="none" stroke="#38bdf8" stroke-width="4"/>
+  </g>
+  <!-- check mark on the middle key -->
+  <path d="M117 143 l10 10 l20 -22" fill="none" stroke="#052e16" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

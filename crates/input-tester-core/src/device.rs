@@ -54,6 +54,87 @@ impl DeviceKind {
     }
 }
 
+/// Well-known USB vendor ids, for naming devices that report no product string.
+#[must_use]
+pub fn vendor_name(vendor_id: u16) -> Option<&'static str> {
+    Some(match vendor_id {
+        0x045E => "Microsoft",
+        0x046D => "Logitech",
+        0x1038 => "SteelSeries",
+        0x1532 => "Razer",
+        0x1B1C => "Corsair",
+        0x0951 | 0x03F0 => "HyperX",
+        0x3434 => "Keychron",
+        0x320F => "Glorious",
+        0x1E7D => "ROCCAT",
+        0x093A => "Pixart",
+        0x258A => "SINO WEALTH",
+        0x054C => "Sony",
+        0x057E => "Nintendo",
+        0x044F => "Thrustmaster",
+        0x0EB7 => "Fanatec",
+        0x231D => "VKB",
+        0x06A3 => "Saitek",
+        0x0738 => "Mad Catz",
+        _ => return None,
+    })
+}
+
+/// Model name of a Microsoft (vendor `045E`) Xbox controller by USB/Bluetooth product id.
+#[must_use]
+pub fn xbox_model(product_id: u16) -> Option<&'static str> {
+    Some(match product_id {
+        0x0B12 | 0x0B13 => "Xbox Series X|S Controller",
+        0x02EA | 0x02FD | 0x0B20 => "Xbox One S Controller",
+        0x02E3 | 0x0B00 | 0x0B05 | 0x0B22 => "Xbox Elite Controller Series 2",
+        0x02D1 | 0x02DD | 0x02E0 => "Xbox One Controller",
+        0x0B0A | 0x0B0C => "Xbox Adaptive Controller",
+        0x028E | 0x028F | 0x0719 => "Xbox 360 Controller",
+        _ => return None,
+    })
+}
+
+/// Decides whether a physical device with several HID interfaces is a keyboard or a mouse.
+///
+/// Many mice expose a keyboard interface (for macro keys) and many keyboards a mouse one, so the
+/// product name decides first; otherwise any mouse interface makes it a mouse (keyboards with a
+/// mouse interface nearly always say "keyboard" in their name).
+#[must_use]
+pub fn physical_kind(product: Option<&str>, has_mouse_interface: bool) -> DeviceKind {
+    let name = product.unwrap_or_default().to_ascii_lowercase();
+    if name.contains("mouse") || name.contains("rival") || name.contains("trackball") {
+        DeviceKind::Mouse
+    } else if name.contains("keyboard") || name.contains("kbd") {
+        DeviceKind::Keyboard
+    } else if has_mouse_interface {
+        DeviceKind::Mouse
+    } else {
+        DeviceKind::Keyboard
+    }
+}
+
+/// A display name for a device: its product string, else vendor + kind + product id.
+#[must_use]
+pub fn display_name(
+    product: Option<&str>,
+    kind: DeviceKind,
+    vendor_id: Option<u16>,
+    product_id: Option<u16>,
+) -> String {
+    if let Some(p) = product.map(str::trim).filter(|p| !p.is_empty()) {
+        return p.to_owned();
+    }
+    let kind = match kind {
+        DeviceKind::Mouse => "Mouse",
+        _ => "Keyboard",
+    };
+    match (vendor_id.and_then(vendor_name), vendor_id, product_id) {
+        (Some(vendor), _, Some(pid)) => format!("{vendor} {kind} ({pid:04X})"),
+        (None, Some(vid), Some(pid)) => format!("{kind} ({vid:04X}:{pid:04X})"),
+        _ => kind.to_owned(),
+    }
+}
+
 /// What the device list shows for one device.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -154,6 +235,24 @@ impl DeviceState {
             axes: axes.iter().map(|a| ((*a).to_owned(), stick())).collect(),
             motion: (0, 0),
             scroll: (0, 0),
+        }
+    }
+
+    /// Takes a re-announcement of the same device: new name or kind, and any controls it now
+    /// lists that were not known yet. Progress on existing controls is kept.
+    pub fn update(&mut self, info: DeviceInfo, buttons: &[&str], axes: &[&str]) {
+        self.info = info;
+        for b in buttons {
+            self.buttons.entry((*b).to_owned()).or_insert(ButtonState {
+                pressed: false,
+                value: 0.0,
+                tested: false,
+            });
+        }
+        for a in axes {
+            self.axes
+                .entry((*a).to_owned())
+                .or_insert(AxisState::at_rest(true));
         }
     }
 
@@ -262,6 +361,53 @@ mod tests {
             vendor_id: None,
             product_id: None,
         }
+    }
+
+    // Regression: a G203 mouse also exposes a keyboard interface, and a KOORUI keyboard a mouse
+    // one; both were listed as extra devices of the wrong kind.
+    #[test]
+    fn physical_kind_prefers_the_product_name() {
+        assert_eq!(
+            physical_kind(Some("G203 Prodigy Gaming Mouse"), true),
+            DeviceKind::Mouse
+        );
+        assert_eq!(
+            physical_kind(Some("RGB Keyboard"), true),
+            DeviceKind::Keyboard
+        );
+        assert_eq!(
+            physical_kind(None, true),
+            DeviceKind::Mouse,
+            "SteelSeries Rival: no product string"
+        );
+        assert_eq!(physical_kind(None, false), DeviceKind::Keyboard);
+    }
+
+    #[test]
+    fn xbox_models_by_product_id() {
+        assert_eq!(
+            xbox_model(0x0B13),
+            Some("Xbox Series X|S Controller"),
+            "Bluetooth Series X"
+        );
+        assert_eq!(xbox_model(0x028E), Some("Xbox 360 Controller"));
+        assert_eq!(xbox_model(0x1234), None);
+    }
+
+    #[test]
+    fn display_names_fall_back_to_the_vendor() {
+        assert_eq!(
+            display_name(Some(" RGB Keyboard "), DeviceKind::Keyboard, None, None),
+            "RGB Keyboard"
+        );
+        assert_eq!(
+            display_name(None, DeviceKind::Mouse, Some(0x1038), Some(0x184C)),
+            "SteelSeries Mouse (184C)"
+        );
+        assert_eq!(
+            display_name(None, DeviceKind::Keyboard, Some(0xABCD), Some(1)),
+            "Keyboard (ABCD:0001)"
+        );
     }
 
     #[test]

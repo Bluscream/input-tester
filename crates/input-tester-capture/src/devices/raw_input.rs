@@ -5,13 +5,16 @@
 #![allow(unsafe_code)] // FFI to user32/hid/kernel32 is the whole purpose of this module.
 
 use std::{
+    collections::{HashMap, HashSet},
     mem::{size_of, zeroed},
     ptr,
     sync::{Mutex, PoisonError, mpsc},
     thread::{self, JoinHandle},
 };
 
-use input_tester_core::device::{ControlEvent, DeviceId, DeviceInfo, DeviceKind, MOUSE_BUTTONS};
+use input_tester_core::device::{
+    ControlEvent, DeviceId, DeviceInfo, DeviceKind, MOUSE_BUTTONS, display_name, physical_kind,
+};
 use windows_sys::{
     Win32::{
         Devices::HumanInterfaceDevice::HidD_GetProductString,
@@ -195,7 +198,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     send(event);
                 }
             }
-            GIDC_REMOVAL => send(DeviceEvent::Removed(device_id(lparam as HANDLE))),
+            GIDC_REMOVAL => {
+                if let Some(event) = remove(lparam as HANDLE) {
+                    send(event);
+                }
+            }
             _ => {}
         },
         _ => {}
@@ -204,12 +211,107 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn device_id(handle: HANDLE) -> DeviceId {
-    DeviceId(format!("raw:{:x}", handle as usize))
+/// One physical device: Windows reports each of its HID interfaces (keyboard, mouse, media keys,
+/// macro keys) as a separate Raw Input device, so they are grouped by vendor and product id.
+struct Group {
+    id: DeviceId,
+    handles: HashSet<usize>,
+    has_mouse: bool,
+    product: Option<String>,
+    vendor_id: Option<u16>,
+    product_id: Option<u16>,
 }
 
-/// Reports every keyboard and mouse present at startup (arrivals cover later ones).
-fn list_existing() {
+#[derive(Default)]
+struct Groups {
+    by_key: HashMap<String, Group>,
+    key_of_handle: HashMap<usize, String>,
+}
+
+static GROUPS: Mutex<Option<Groups>> = Mutex::new(None);
+
+fn with_groups<T>(f: impl FnOnce(&mut Groups) -> T) -> T {
+    let mut guard = GROUPS.lock().unwrap_or_else(PoisonError::into_inner);
+    f(guard.get_or_insert_with(Groups::default))
+}
+
+/// The device id input from `handle` is reported under (its physical device's).
+fn device_id(handle: HANDLE) -> DeviceId {
+    let raw = handle as usize;
+    with_groups(|g| {
+        g.key_of_handle
+            .get(&raw)
+            .and_then(|key| g.by_key.get(key))
+            .map(|group| group.id.clone())
+    })
+    .unwrap_or_else(|| DeviceId(format!("raw:{raw:x}")))
+}
+
+impl Group {
+    fn added(&self) -> DeviceEvent {
+        let kind = physical_kind(self.product.as_deref(), self.has_mouse);
+        let buttons = if kind == DeviceKind::Mouse {
+            MOUSE_BUTTONS.to_vec()
+        } else {
+            Vec::new()
+        };
+        DeviceEvent::Added {
+            info: DeviceInfo {
+                id: self.id.clone(),
+                kind,
+                name: display_name(
+                    self.product.as_deref(),
+                    kind,
+                    self.vendor_id,
+                    self.product_id,
+                ),
+                backend: "raw-input",
+                vendor_id: self.vendor_id,
+                product_id: self.product_id,
+            },
+            buttons,
+            axes: Vec::new(),
+        }
+    }
+}
+
+/// Forgets an interface; reports the physical device as removed once its last one is gone,
+/// or re-describes it otherwise.
+fn remove(handle: HANDLE) -> Option<DeviceEvent> {
+    let raw = handle as usize;
+    with_groups(|g| {
+        let key = g.key_of_handle.remove(&raw)?;
+        let group = g.by_key.get_mut(&key)?;
+        group.handles.remove(&raw);
+        if group.handles.is_empty() {
+            let id = group.id.clone();
+            g.by_key.remove(&key);
+            Some(DeviceEvent::Removed(id))
+        } else {
+            None
+        }
+    })
+}
+
+/// Product ids of the Microsoft (`045E`) HID game controllers currently present: `XInput` does
+/// not say which model a pad is, so its name comes from these.
+pub(super) fn microsoft_controller_pids() -> Vec<u16> {
+    const RIM_TYPEHID: u32 = 2;
+    let mut pids: Vec<u16> = device_handles()
+        .into_iter()
+        .filter(|h| device_type(*h) == Some(RIM_TYPEHID))
+        .filter_map(device_path)
+        .filter_map(|path| match vid_pid(&path) {
+            (Some(0x045E), Some(pid)) => Some(pid),
+            _ => None,
+        })
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+fn device_handles() -> Vec<HANDLE> {
     let mut count = 0u32;
     #[allow(clippy::cast_possible_truncation)] // small struct
     let size = size_of::<RAWINPUTDEVICELIST>() as u32;
@@ -224,49 +326,54 @@ fn list_existing() {
             "listing raw input devices failed: {}",
             std::io::Error::last_os_error()
         );
-        return;
+        return Vec::new();
     }
-    for dev in list.iter().take(got as usize) {
-        if let Some(event) = describe(dev.hDevice) {
+    list.iter().take(got as usize).map(|d| d.hDevice).collect()
+}
+
+/// Reports every keyboard and mouse present at startup (arrivals cover later ones).
+fn list_existing() {
+    for handle in device_handles() {
+        if let Some(event) = describe(handle) {
             send(event);
         }
     }
 }
 
-/// Builds the `Added` event for a keyboard or mouse; `None` for other device types.
+/// Registers a keyboard or mouse interface with its physical device and returns the device's
+/// (possibly updated) `Added` event; `None` for other device types.
 fn describe(handle: HANDLE) -> Option<DeviceEvent> {
     let path = device_path(handle)?;
-    let kind = match device_type(handle)? {
-        RIM_TYPEKEYBOARD => DeviceKind::Keyboard,
-        RIM_TYPEMOUSE => DeviceKind::Mouse,
+    let is_mouse = match device_type(handle)? {
+        RIM_TYPEKEYBOARD => false,
+        RIM_TYPEMOUSE => true,
         _ => return None,
     };
     let (vendor_id, product_id) = vid_pid(&path);
-    let fallback = match kind {
-        DeviceKind::Keyboard => "Keyboard",
-        _ => "Mouse",
+    let raw = handle as usize;
+    // Without a VID/PID (e.g. a PS/2 keyboard) the interface is its own device.
+    let key = match (vendor_id, product_id) {
+        (Some(v), Some(p)) => format!("usb:{v:04x}:{p:04x}"),
+        _ => format!("raw:{raw:x}"),
     };
-    let name = product_string(&path).unwrap_or_else(|| match (vendor_id, product_id) {
-        (Some(v), Some(p)) => format!("{fallback} ({v:04X}:{p:04X})"),
-        _ => fallback.to_owned(),
-    });
-    let buttons = if kind == DeviceKind::Mouse {
-        MOUSE_BUTTONS.to_vec()
-    } else {
-        Vec::new()
-    };
-    Some(DeviceEvent::Added {
-        info: DeviceInfo {
-            id: device_id(handle),
-            kind,
-            name,
-            backend: "raw-input",
+    let product = product_string(&path);
+    Some(with_groups(|g| {
+        g.key_of_handle.insert(raw, key.clone());
+        let group = g.by_key.entry(key.clone()).or_insert_with(|| Group {
+            id: DeviceId(key),
+            handles: HashSet::new(),
+            has_mouse: false,
+            product: None,
             vendor_id,
             product_id,
-        },
-        buttons,
-        axes: Vec::new(),
-    })
+        });
+        group.handles.insert(raw);
+        group.has_mouse |= is_mouse;
+        if group.product.is_none() {
+            group.product = product;
+        }
+        group.added()
+    }))
 }
 
 fn device_type(handle: HANDLE) -> Option<u32> {
