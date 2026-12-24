@@ -345,10 +345,10 @@ impl Minesweeper {
             return Some(Rgb::new(170, 60, 255).scaled(100.0 * pulse));
         }
         let Some(at) = c.revealed_at else {
-            return Some(Rgb::new(20, 50, 160)); // hidden: deep blue
+            return Some(HIDDEN);
         };
         if now < at {
-            return Some(Rgb::new(20, 50, 160)); // the ripple has not reached it yet
+            return Some(HIDDEN); // the ripple has not reached it yet
         }
         let settled = number_color(c.adjacent);
         let k = (now.duration_since(at).as_secs_f32() / FLASH.as_secs_f32()).min(1.0);
@@ -481,9 +481,13 @@ fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
 }
 
 /// Classic Minesweeper number colours (bright, for LEDs); 0 is a soft white.
+/// An unopened key.
+const HIDDEN: Rgb = Rgb::WHITE;
+
 fn number_color(n: u8) -> Rgb {
     match n {
-        0 => Rgb::new(40, 40, 48),
+        // Opened and empty: off.
+        0 => Rgb::new(0, 0, 0),
         1 => Rgb::new(0, 110, 255),
         2 => Rgb::new(0, 210, 60),
         3 => Rgb::new(255, 200, 0),
@@ -491,7 +495,8 @@ fn number_color(n: u8) -> Rgb {
         5 => Rgb::new(255, 0, 0),
         6 => Rgb::new(255, 0, 170),
         7 => Rgb::new(0, 230, 230),
-        _ => Rgb::WHITE,
+        // Not white: that now means unopened.
+        _ => Rgb::new(140, 70, 0),
     }
 }
 
