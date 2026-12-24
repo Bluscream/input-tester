@@ -66,6 +66,8 @@ struct Inner {
     devices: Devices,
     /// Kept alive for its side effect: dropping it stops device discovery.
     monitor: Option<DeviceMonitor>,
+    /// The device list also shows hidden devices (so they can be unhidden). Not persisted.
+    show_hidden: bool,
 }
 
 pub struct App {
@@ -111,6 +113,8 @@ pub struct Snapshot {
     devices: Vec<DeviceView>,
     selected: DeviceId,
     selected_kind: DeviceKind,
+    hidden_count: usize,
+    show_hidden: bool,
 }
 
 impl App {
@@ -126,7 +130,6 @@ impl App {
             let session = Session::new(mapping, Vec::new());
             Self {
                 inner: Mutex::new(Inner {
-                    settings,
                     phase: Phase::Setup,
                     device: DeviceStatus::Disabled,
                     led_names: Vec::new(),
@@ -136,8 +139,10 @@ impl App {
                     input_error: None,
                     test_id: 0,
                     web_combo: ComboDetector::new(),
-                    devices: Devices::new(),
+                    devices: Devices::new(&settings.hidden_devices),
                     monitor: None,
+                    show_hidden: false,
+                    settings,
                 }),
                 lighting,
                 handle,
@@ -293,6 +298,7 @@ impl App {
             let mut inner = self.lock();
             match report {
                 Report::Status(status) => inner.device = status,
+                Report::Names(names) => inner.devices.set_names(names),
                 Report::Device { led_names, colors } => {
                     if led_names != inner.led_names && inner.phase == Phase::Testing {
                         // Rebuilding would wipe the progress of the running test.
@@ -520,6 +526,40 @@ impl App {
         self.connect_lighting(&self.lock().settings);
     }
 
+    fn write_settings(&self, settings: &Settings) -> Result<()> {
+        let json = serde_json::to_string_pretty(settings).context("serializing settings")?;
+        if let Some(dir) = self.settings_path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        std::fs::write(&self.settings_path, json)
+            .with_context(|| format!("writing {}", self.settings_path.display()))
+    }
+
+    /// Hides a device from the list (or shows it again) and remembers that in the settings.
+    pub fn set_device_hidden(&self, id: &str, hidden: bool) -> Result<()> {
+        let settings = {
+            let mut inner = self.lock();
+            let list = &mut inner.settings.hidden_devices;
+            list.retain(|h| h != id);
+            if hidden {
+                list.push(id.to_owned());
+            }
+            inner.settings = std::mem::take(&mut inner.settings).sanitized();
+            let s = inner.settings.clone();
+            inner.devices.set_hidden(&s.hidden_devices);
+            s
+        };
+        self.write_settings(&settings)?;
+        self.emit();
+        Ok(())
+    }
+
+    /// Shows or stops showing hidden devices in the list.
+    pub fn show_hidden(&self, show: bool) {
+        self.lock().show_hidden = show;
+        self.emit();
+    }
+
     /// Saves and applies settings; returns the resulting snapshot so the form can show the
     /// sanitized values.
     pub fn save_settings(self: &Arc<Self>, settings: Settings) -> Result<Snapshot> {
@@ -527,14 +567,10 @@ impl App {
         if self.lock().phase == Phase::Testing {
             bail!("Settings cannot change while a test is running.");
         }
-        let json = serde_json::to_string_pretty(&settings).context("serializing settings")?;
-        if let Some(dir) = self.settings_path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        std::fs::write(&self.settings_path, json)
-            .with_context(|| format!("writing {}", self.settings_path.display()))?;
+        self.write_settings(&settings)?;
         {
             let mut inner = self.lock();
+            inner.devices.set_hidden(&settings.hidden_devices);
             let old = std::mem::replace(&mut inner.settings, settings.clone());
             if (old.layout, old.media_keys) != (settings.layout, settings.media_keys) {
                 Self::rebuild_session(&mut inner);
@@ -618,9 +654,11 @@ impl App {
             done,
             total,
             complete: total > 0 && done == total,
-            devices: inner.devices.views(),
+            devices: inner.devices.views(inner.show_hidden),
             selected: selected.info.id.clone(),
             selected_kind: selected.info.kind,
+            hidden_count: inner.devices.hidden_count(),
+            show_hidden: inner.show_hidden,
         }
     }
 

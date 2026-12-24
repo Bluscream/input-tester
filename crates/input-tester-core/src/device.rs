@@ -80,6 +80,17 @@ pub fn vendor_name(vendor_id: u16) -> Option<&'static str> {
     })
 }
 
+/// `VID_xxxx` / `PID_xxxx` from a device path like `\\?\HID#VID_046D&PID_C092&MI_00#…`.
+#[must_use]
+pub fn usb_ids(path: &str) -> (Option<u16>, Option<u16>) {
+    let upper = path.to_ascii_uppercase();
+    let hex_after = |tag: &str| {
+        let start = upper.find(tag)? + tag.len();
+        u16::from_str_radix(upper.get(start..start + 4)?, 16).ok()
+    };
+    (hex_after("VID_"), hex_after("PID_"))
+}
+
 /// Model name of a Microsoft (vendor `045E`) Xbox controller by USB/Bluetooth product id.
 #[must_use]
 pub fn xbox_model(product_id: u16) -> Option<&'static str> {
@@ -381,6 +392,17 @@ mod tests {
             "SteelSeries Rival: no product string"
         );
         assert_eq!(physical_kind(None, false), DeviceKind::Keyboard);
+    }
+
+    #[test]
+    fn parses_usb_ids_from_device_paths() {
+        let p =
+            r"\\?\HID#VID_046D&PID_C092&MI_00#7&2a&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}";
+        assert_eq!(usb_ids(p), (Some(0x046D), Some(0xC092)));
+        // OpenRGB reports locations with a "HID: " prefix.
+        let openrgb = r"HID: \\?\HID#VID_320F&PID_505B&MI_01&Col04#7&2d4dfd54&0&0003#{4d1e}";
+        assert_eq!(usb_ids(openrgb), (Some(0x320F), Some(0x505B)));
+        assert_eq!(usb_ids(r"\\?\ACPI#PNP0303#4&1d4"), (None, None));
     }
 
     #[test]

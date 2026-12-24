@@ -11,6 +11,8 @@ pub struct Settings {
     /// Show and test media keys and the volume knob (prev/stop/next, volume down/up, knob
     /// click) even when the keyboard has no LEDs for them.
     pub media_keys: bool,
+    /// Device ids hidden from the device list (e.g. `usb:04d9:1702`).
+    pub hidden_devices: Vec<String>,
     pub input: InputSettings,
     pub window: WindowSettings,
     pub exit: ExitSettings,
@@ -22,6 +24,7 @@ impl Default for Settings {
         Self {
             layout: Layout::default(),
             media_keys: true,
+            hidden_devices: Vec::new(),
             input: InputSettings::default(),
             window: WindowSettings::default(),
             exit: ExitSettings::default(),
@@ -236,6 +239,10 @@ impl Settings {
             self.input.block_keyboard = false;
             self.input.block_mouse = false;
         }
+        self.hidden_devices.retain(|id| !id.trim().is_empty());
+        self.hidden_devices.sort();
+        self.hidden_devices.dedup();
+        let l = &mut self.lighting;
         if l.port == 0 {
             l.port = LightingSettings::default().port;
         }

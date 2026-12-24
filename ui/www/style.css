@@ -115,7 +115,18 @@ body[data-phase="testing"] .workspace { grid-template-columns: 1fr; }
 .devices { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
 .devices h2 { font-size: 14px; margin: 2px 4px 8px; }
 .devices ul { list-style: none; margin: 0; padding: 0; }
-.devices li button {
+.devices li { position: relative; }
+.devices li.is-hidden { opacity: 0.5; }
+.devices .dev-hide {
+  position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; padding: 0;
+  border: none; background: transparent; color: var(--muted); font-size: 15px; line-height: 1;
+  opacity: 0; transition: opacity 80ms;
+}
+.devices li:hover .dev-hide, .devices .dev-hide:focus-visible, .devices li.is-hidden .dev-hide { opacity: 1; }
+.devices .dev-hide:hover { color: var(--text); }
+.devices button.link { width: 100%; border: none; background: none; color: var(--muted); font-size: 12px; padding: 4px; }
+.devices button.link:hover { color: var(--text); text-decoration: underline; }
+.devices li .dev-select {
   width: 100%; text-align: left; display: grid; grid-template-columns: 22px 1fr auto;
   gap: 6px; align-items: center; border: 1px solid transparent; margin-bottom: 4px; padding: 6px 8px;
 }

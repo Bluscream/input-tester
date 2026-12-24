@@ -86,6 +86,8 @@ fn main() -> anyhow::Result<()> {
             commands::reconnect,
             commands::web_key,
             commands::select_device,
+            commands::set_device_hidden,
+            commands::show_hidden,
             commands::quit
         ])
         .build(tauri::generate_context!())?;

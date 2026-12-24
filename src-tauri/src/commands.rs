@@ -52,6 +52,17 @@ pub fn select_device(app: AppState<'_>, id: String) {
 }
 
 #[tauri::command]
+pub fn set_device_hidden(app: AppState<'_>, id: String, hidden: bool) -> Result<(), String> {
+    app.set_device_hidden(&id, hidden)
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub fn show_hidden(app: AppState<'_>, show: bool) {
+    app.show_hidden(show);
+}
+
+#[tauri::command]
 pub fn quit(app: AppState<'_>) {
     app.quit();
 }

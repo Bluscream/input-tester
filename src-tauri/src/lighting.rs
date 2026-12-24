@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use input_tester_core::Rgb;
+use input_tester_core::device::usb_ids;
 use openrgb2::{Color, Controller, ControllerModeKind, DeviceType, OpenRgbClient};
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -53,6 +54,8 @@ pub enum Report {
         led_names: Vec<String>,
         colors: Vec<Rgb>,
     },
+    /// Every `OpenRGB` device's USB vendor/product id and name, for naming input devices.
+    Names(Vec<(u16, u16, String)>),
 }
 
 struct Connection {
@@ -100,7 +103,8 @@ async fn handle(
         Command::Connect { host, port, device } => {
             *conn = None;
             report(Report::Status(DeviceStatus::Connecting));
-            let c = connect(&host, port, device.as_deref()).await?;
+            let (c, names) = connect(&host, port, device.as_deref()).await?;
+            report(Report::Names(names));
             report_connected(&c, report);
             report_device(&c, report);
             *conn = Some(c);
@@ -154,7 +158,12 @@ async fn handle(
     Ok(())
 }
 
-async fn connect(host: &str, port: u16, device: Option<&str>) -> Result<Connection> {
+/// Connects and picks the device to drive; also returns every device's USB ids and name.
+async fn connect(
+    host: &str,
+    port: u16,
+    device: Option<&str>,
+) -> Result<(Connection, Vec<(u16, u16, String)>)> {
     let mut client = OpenRgbClient::connect_to((host, port), PROTOCOL_VERSION)
         .await
         .with_context(|| format!("connecting to OpenRGB at {host}:{port}"))?;
@@ -166,6 +175,15 @@ async fn connect(host: &str, port: u16, device: Option<&str>) -> Result<Connecti
         .get_all_controllers()
         .await
         .context("listing devices")?;
+    // First name per id wins: one USB device can appear as several OpenRGB devices.
+    let mut names: Vec<(u16, u16, String)> = Vec::new();
+    for c in controllers.iter() {
+        if let (Some(vid), Some(pid)) = usb_ids(c.location())
+            && !names.iter().any(|(v, p, _)| (*v, *p) == (vid, pid))
+        {
+            names.push((vid, pid, c.name().to_owned()));
+        }
+    }
     let controller = controllers
         .into_iter()
         .find(|c| match device {
@@ -181,11 +199,12 @@ async fn connect(host: &str, port: u16, device: Option<&str>) -> Result<Connecti
         leds = controller.num_leds(),
         "openrgb connected"
     );
-    Ok(Connection {
+    let conn = Connection {
         _client: client,
         controller,
         saved: None,
-    })
+    };
+    Ok((conn, names))
 }
 
 async fn end(conn: Option<&mut Connection>, restore: bool, report: &impl Fn(Report)) -> Result<()> {

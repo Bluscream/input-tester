@@ -35,12 +35,15 @@ interface DeviceView {
   scroll: [number, number];
   done: number;
   total: number;
+  hidden: boolean;
 }
 
 interface Snapshot {
   devices: DeviceView[];
   selected: string;
   selectedKind: DeviceKind;
+  hiddenCount: number;
+  showHidden: boolean;
   phase: "setup" | "testing";
   settings: Record<string, unknown>;
   device: DeviceStatus;
@@ -158,7 +161,10 @@ function hex4(n: number | null): string {
   return n === null ? "????" : n.toString(16).toUpperCase().padStart(4, "0");
 }
 
-interface DeviceRow { li: HTMLLIElement; button: HTMLButtonElement; icon: HTMLSpanElement; name: HTMLSpanElement; prog: HTMLSpanElement; sub: HTMLSpanElement }
+interface DeviceRow {
+  li: HTMLLIElement; button: HTMLButtonElement; hide: HTMLButtonElement;
+  icon: HTMLSpanElement; name: HTMLSpanElement; prog: HTMLSpanElement; sub: HTMLSpanElement;
+}
 const deviceRows = new Map<string, DeviceRow>();
 
 function deviceRow(id: string): DeviceRow {
@@ -167,15 +173,22 @@ function deviceRow(id: string): DeviceRow {
   const li = document.createElement("li");
   const button = document.createElement("button");
   button.type = "button";
+  button.className = "dev-select";
+  const hide = document.createElement("button");
+  hide.type = "button";
+  hide.className = "dev-hide";
   const span = (cls: string): HTMLSpanElement => {
     const s = document.createElement("span");
     s.className = cls;
     return s;
   };
-  const row = { li, button, icon: span("dev-icon"), name: span("dev-name"), prog: span("dev-progress"), sub: span("dev-sub") };
+  const row = { li, button, hide, icon: span("dev-icon"), name: span("dev-name"), prog: span("dev-progress"), sub: span("dev-sub") };
   button.append(row.icon, row.name, row.prog, row.sub);
   button.addEventListener("click", () => { invoke("select_device", { id }).catch(console.error); });
-  li.append(button);
+  hide.addEventListener("click", () => {
+    invoke("set_device_hidden", { id, hidden: !li.classList.contains("is-hidden") }).catch(console.error);
+  });
+  li.append(button, hide);
   deviceRows.set(id, row);
   return row;
 }
@@ -194,8 +207,16 @@ function renderDeviceList(s: Snapshot): void {
     r.name.textContent = d.info.name;
     r.prog.textContent = d.info.kind === "keyboard" ? "" : `${d.done}/${d.total}`;
     r.sub.textContent = `${d.info.kind} · ${d.info.backend}`;
+    r.li.classList.toggle("is-hidden", d.hidden);
+    // The stand-in keyboard is not a real device; it cannot be hidden.
+    r.hide.hidden = d.info.backend === "hook";
+    r.hide.textContent = d.hidden ? "↺" : "×";
+    r.hide.title = d.hidden ? "Show this device again" : "Hide this device";
     if (list.children[i] !== r.li) list.insertBefore(r.li, list.children[i] ?? null);
   });
+  const toggle = el<HTMLButtonElement>("show-hidden");
+  toggle.hidden = s.hiddenCount === 0;
+  toggle.textContent = s.showHidden ? "Hide hidden devices" : `Show ${s.hiddenCount} hidden`;
   for (const [id, r] of deviceRows) {
     if (!seen.has(id)) {
       r.li.remove();
@@ -390,6 +411,10 @@ window.addEventListener("contextmenu", (ev) => { if (current?.phase === "testing
 for (const [id, cmd] of [["start", "start_test"], ["stop", "stop_test"], ["reset", "reset_test"], ["reconnect", "reconnect"]] as const) {
   el(id).addEventListener("click", () => { invoke(cmd).catch(console.error); });
 }
+
+el("show-hidden").addEventListener("click", () => {
+  invoke("show_hidden", { show: !(current?.showHidden ?? false) }).catch(console.error);
+});
 
 void tauri.event.listen<Snapshot>("snapshot", (e) => render(e.payload));
 invoke<Snapshot>("snapshot").then(render).catch(console.error);

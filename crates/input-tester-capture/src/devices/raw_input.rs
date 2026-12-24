@@ -419,15 +419,7 @@ fn device_path(handle: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..end]))
 }
 
-/// `VID_xxxx` / `PID_xxxx` from a device path like `\\?\HID#VID_046D&PID_C092&MI_00#…`.
-fn vid_pid(path: &str) -> (Option<u16>, Option<u16>) {
-    let upper = path.to_ascii_uppercase();
-    let hex_after = |tag: &str| {
-        let start = upper.find(tag)? + tag.len();
-        u16::from_str_radix(upper.get(start..start + 4)?, 16).ok()
-    };
-    (hex_after("VID_"), hex_after("PID_"))
-}
+use input_tester_core::device::usb_ids as vid_pid;
 
 /// The device's USB product string, if the HID driver exposes one.
 fn product_string(path: &str) -> Option<String> {
@@ -535,18 +527,5 @@ fn on_input(raw: HRAWINPUT) {
                 dy: mouse.lLastY,
             },
         ));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_vid_pid_from_device_paths() {
-        let p =
-            r"\\?\HID#VID_046D&PID_C092&MI_00#7&2a&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}";
-        assert_eq!(vid_pid(p), (Some(0x046D), Some(0xC092)));
-        assert_eq!(vid_pid(r"\\?\ACPI#PNP0303#4&1d4"), (None, None));
     }
 }

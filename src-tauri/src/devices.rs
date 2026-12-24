@@ -1,20 +1,24 @@
 //! The list of plugged-in devices, which one is selected for testing, and their live state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use input_tester_capture::devices::DeviceEvent;
 use input_tester_core::device::{ControlEvent, DeviceId, DeviceInfo, DeviceKind, DeviceState};
 use serde::Serialize;
 
-/// Key presses come from the keyboard hook, which cannot tell keyboards apart while blocking;
-/// this entry stands for "whichever keyboard is being typed on" and is always present.
-pub const ALL_KEYBOARDS: &str = "kbd:all";
+/// Stand-in keyboard, listed only when no real keyboard can be (e.g. without Raw Input).
+/// Key presses come from the keyboard hook, which cannot tell keyboards apart anyway.
+const FALLBACK_KEYBOARD: &str = "kbd:any";
 
 pub struct Devices {
-    /// The permanent "all keyboards" entry, kept apart so a selection can always resolve.
-    all: DeviceState,
+    fallback: DeviceState,
     map: BTreeMap<DeviceId, DeviceState>,
-    selected: DeviceId,
+    /// What the user picked; `None` (or a device that went away) means "pick a default".
+    picked: Option<DeviceId>,
+    /// `OpenRGB` device names by USB vendor/product id: nicer than USB product strings.
+    names: Vec<(u16, u16, String)>,
+    /// Devices the user hid from the list (stable ids like `usb:04d9:1702`).
+    hidden: BTreeSet<DeviceId>,
 }
 
 #[derive(Clone, Serialize)]
@@ -24,15 +28,16 @@ pub struct DeviceView {
     state: DeviceState,
     done: usize,
     total: usize,
+    hidden: bool,
 }
 
 impl Devices {
-    pub fn new() -> Self {
-        let all = DeviceState::new(
+    pub fn new(hidden: &[String]) -> Self {
+        let fallback = DeviceState::new(
             DeviceInfo {
-                id: DeviceId(ALL_KEYBOARDS.to_owned()),
+                id: DeviceId(FALLBACK_KEYBOARD.to_owned()),
                 kind: DeviceKind::Keyboard,
-                name: "Keyboard (all)".to_owned(),
+                name: "Keyboard".to_owned(),
                 backend: "hook",
                 vendor_id: None,
                 product_id: None,
@@ -41,10 +46,40 @@ impl Devices {
             &[],
         );
         Self {
-            all,
+            fallback,
             map: BTreeMap::new(),
-            selected: DeviceId(ALL_KEYBOARDS.to_owned()),
+            picked: None,
+            names: Vec::new(),
+            hidden: hidden.iter().map(|h| DeviceId(h.clone())).collect(),
         }
+    }
+
+    /// Renames a device after its `OpenRGB` counterpart, if one shares its USB ids.
+    fn named(&self, mut info: DeviceInfo) -> DeviceInfo {
+        if let (Some(vid), Some(pid)) = (info.vendor_id, info.product_id)
+            && let Some((_, _, name)) = self.names.iter().find(|(v, p, _)| (*v, *p) == (vid, pid))
+        {
+            info.name.clone_from(name);
+        }
+        info
+    }
+
+    /// Takes `OpenRGB`'s device names and applies them to the devices listed so far.
+    pub fn set_names(&mut self, names: Vec<(u16, u16, String)>) {
+        self.names = names;
+        let ids: Vec<DeviceId> = self.map.keys().cloned().collect();
+        for id in ids {
+            if let Some(info) = self.map.get(&id).map(|d| d.info.clone()) {
+                let renamed = self.named(info);
+                if let Some(dev) = self.map.get_mut(&id) {
+                    dev.info = renamed;
+                }
+            }
+        }
+    }
+
+    pub fn set_hidden(&mut self, hidden: &[String]) {
+        self.hidden = hidden.iter().map(|h| DeviceId(h.clone())).collect();
     }
 
     /// Applies a monitor event. Returns `true` if anything visible changed.
@@ -55,7 +90,7 @@ impl Devices {
                 buttons,
                 axes,
             } => {
-                tracing::info!(id = %info.id.0, kind = ?info.kind, name = %info.name, "device added");
+                let info = self.named(info);
                 // Re-announcements (another interface of the same device, or Raw Input listing
                 // present devices again) update the entry and keep its progress.
                 match self.map.get_mut(&info.id) {
@@ -65,6 +100,7 @@ impl Devices {
                         true
                     }
                     None => {
+                        tracing::info!(id = %info.id.0, kind = ?info.kind, name = %info.name, "device added");
                         let id = info.id.clone();
                         self.map.insert(id, DeviceState::new(info, &buttons, &axes));
                         true
@@ -73,19 +109,14 @@ impl Devices {
             }
             DeviceEvent::Removed(id) => {
                 tracing::info!(id = %id.0, "device removed");
-                if self.selected == id {
-                    self.selected = DeviceId(ALL_KEYBOARDS.to_owned());
-                }
                 self.map.remove(&id).is_some()
             }
             DeviceEvent::Input(id, input) => match self.map.get_mut(&id) {
                 // Mouse motion is far too frequent to log; everything else is useful.
-                Some(dev) if !matches!(input, ControlEvent::Motion { .. }) => {
-                    tracing::debug!(id = %id.0, ?input, "device input");
-                    dev.apply(input);
-                    true
-                }
                 Some(dev) => {
+                    if !matches!(input, ControlEvent::Motion { .. }) {
+                        tracing::debug!(id = %id.0, ?input, "device input");
+                    }
                     dev.apply(input);
                     true
                 }
@@ -94,22 +125,54 @@ impl Devices {
         }
     }
 
+    /// Devices shown in the list: real ones not hidden, else the fallback keyboard when no
+    /// real keyboard is listed.
+    fn visible(&self) -> impl Iterator<Item = &DeviceState> {
+        let real = self
+            .map
+            .values()
+            .filter(|d| !self.hidden.contains(&d.info.id));
+        let has_keyboard = self
+            .map
+            .values()
+            .any(|d| d.info.kind == DeviceKind::Keyboard && !self.hidden.contains(&d.info.id));
+        let fallback = (!has_keyboard).then_some(&self.fallback);
+        fallback.into_iter().chain(real)
+    }
+
     pub fn select(&mut self, id: &str) -> bool {
         let id = DeviceId(id.to_owned());
-        let known = id == self.all.info.id || self.map.contains_key(&id);
+        let known = self.visible().any(|d| d.info.id == id);
         if known {
-            self.selected = id;
+            self.picked = Some(id);
         }
         known
     }
 
+    /// The device being shown and tested: the user's pick while it is visible, else the
+    /// `OpenRGB`-lit keyboard, else any keyboard, else the first device.
     pub fn selected(&self) -> &DeviceState {
-        self.map.get(&self.selected).unwrap_or(&self.all)
+        let visible: Vec<&DeviceState> = self.visible().collect();
+        let named = |d: &&DeviceState| {
+            self.names
+                .iter()
+                .any(|(v, p, _)| (Some(*v), Some(*p)) == (d.info.vendor_id, d.info.product_id))
+        };
+        let keyboard = |d: &&DeviceState| d.info.kind == DeviceKind::Keyboard;
+        self.picked
+            .as_ref()
+            .and_then(|id| visible.iter().find(|d| &d.info.id == id))
+            .or_else(|| visible.iter().find(|d| keyboard(d) && named(d)))
+            .or_else(|| visible.iter().find(|d| keyboard(d)))
+            .or_else(|| visible.first())
+            .copied()
+            .unwrap_or(&self.fallback)
     }
 
     /// Clears progress of the selected device (keyboards use the key session instead).
     pub fn reset_selected(&mut self) {
-        if let Some(dev) = self.map.get_mut(&self.selected) {
+        let id = self.selected().info.id.clone();
+        if let Some(dev) = self.map.get_mut(&id) {
             dev.reset();
         }
     }
@@ -120,17 +183,98 @@ impl Devices {
         (dev.info.kind != DeviceKind::Keyboard).then(|| dev.progress())
     }
 
-    pub fn views(&self) -> Vec<DeviceView> {
-        std::iter::once(&self.all)
-            .chain(self.map.values())
-            .map(|state| {
-                let (done, total) = state.progress();
-                DeviceView {
-                    state: state.clone(),
-                    done,
-                    total,
-                }
-            })
-            .collect()
+    /// The visible devices, plus hidden ones when `include_hidden` (flagged as such).
+    pub fn views(&self, include_hidden: bool) -> Vec<DeviceView> {
+        let view = |state: &DeviceState, hidden: bool| {
+            let (done, total) = state.progress();
+            DeviceView {
+                state: state.clone(),
+                done,
+                total,
+                hidden,
+            }
+        };
+        let mut out: Vec<DeviceView> = self.visible().map(|s| view(s, false)).collect();
+        if include_hidden {
+            out.extend(
+                self.map
+                    .values()
+                    .filter(|d| self.hidden.contains(&d.info.id))
+                    .map(|s| view(s, true)),
+            );
+        }
+        out
+    }
+
+    /// Number of devices currently hidden (and plugged in).
+    pub fn hidden_count(&self) -> usize {
+        self.map
+            .keys()
+            .filter(|id| self.hidden.contains(*id))
+            .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kbd(id: &str, vid: u16, pid: u16, name: &str) -> DeviceEvent {
+        DeviceEvent::Added {
+            info: DeviceInfo {
+                id: DeviceId(id.to_owned()),
+                kind: DeviceKind::Keyboard,
+                name: name.to_owned(),
+                backend: "raw-input",
+                vendor_id: Some(vid),
+                product_id: Some(pid),
+            },
+            buttons: Vec::new(),
+            axes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fallback_keyboard_only_without_real_keyboards() {
+        let mut d = Devices::new(&[]);
+        assert_eq!(d.views(false).len(), 1);
+        assert_eq!(d.selected().info.id.0, FALLBACK_KEYBOARD);
+        d.apply(kbd("usb:320f:505b", 0x320F, 0x505B, "RGB Keyboard"));
+        let ids: Vec<String> = d
+            .views(false)
+            .iter()
+            .map(|v| v.state.info.id.0.clone())
+            .collect();
+        assert_eq!(ids, ["usb:320f:505b"]);
+    }
+
+    #[test]
+    fn openrgb_names_and_preferred_selection() {
+        let mut d = Devices::new(&[]);
+        d.apply(kbd("usb:04d9:1702", 0x04D9, 0x1702, "USB Keyboard"));
+        d.apply(kbd("usb:320f:505b", 0x320F, 0x505B, "RGB Keyboard"));
+        d.set_names(vec![(0x320F, 0x505B, "KOORUI MK104".to_owned())]);
+        assert_eq!(
+            d.selected().info.name,
+            "KOORUI MK104",
+            "the lit keyboard is the default"
+        );
+        assert!(d.select("usb:04d9:1702"));
+        assert_eq!(d.selected().info.name, "USB Keyboard");
+    }
+
+    #[test]
+    fn hidden_devices_leave_the_list_and_the_selection() {
+        let mut d = Devices::new(&["usb:04d9:1702".to_owned()]);
+        d.apply(kbd("usb:04d9:1702", 0x04D9, 0x1702, "USB Keyboard"));
+        d.apply(kbd("usb:320f:505b", 0x320F, 0x505B, "RGB Keyboard"));
+        assert_eq!(d.views(false).len(), 1);
+        assert_eq!(d.views(true).len(), 2);
+        assert!(
+            !d.select("usb:04d9:1702"),
+            "hidden devices cannot be selected"
+        );
+        assert_eq!(d.selected().info.id.0, "usb:320f:505b");
+        assert_eq!(d.hidden_count(), 1);
     }
 }
