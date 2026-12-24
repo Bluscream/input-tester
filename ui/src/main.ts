@@ -215,7 +215,10 @@ function renderDeviceList(s: Snapshot): void {
     // The stand-in keyboard is not a real device; it cannot be hidden.
     // Stand-in entries (fallback keyboard, "All combined") are not devices; no hiding.
     r.hide.hidden = d.info.backend === "hook" || d.info.backend === "combined";
-    if (d.info.backend === "combined") r.sub.textContent = "every device at once";
+    if (d.info.backend === "combined") {
+      r.sub.textContent = "every device at once";
+      r.prog.textContent = ""; // it has no controls of its own
+    }
     r.hide.textContent = d.hidden ? "↺" : "×";
     r.hide.title = d.hidden ? "Show this device again" : "Hide this device";
     if (list.children[i] !== r.li) list.insertBefore(r.li, list.children[i] ?? null);
