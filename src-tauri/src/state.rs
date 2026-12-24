@@ -439,6 +439,7 @@ impl App {
                 let blocking = Blocking {
                     keyboard: s.input.block_keyboard,
                     mouse: s.input.block_mouse && !testing_mouse,
+                    focus_passthrough: s.input.focus_passthrough,
                 };
                 hook.arm(blocking, failsafe);
             }

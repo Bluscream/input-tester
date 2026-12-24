@@ -62,6 +62,7 @@
             </label>
             <label><input type="checkbox" name="input.blockKeyboard" /> Block keyboard during test</label>
             <label><input type="checkbox" name="input.blockMouse" /> Block mouse during test</label>
+            <label title="While the test window is in front, ordinary keys go to it (system shortcuts stay blocked). Windows only."><input type="checkbox" name="input.focusPassthrough" /> Let keys reach the test window while it is in front</label>
             <label title="Blocking is always released after this long, even if no exit key works.">Failsafe release after
               <input type="number" name="input.failsafeSeconds" min="30" max="600" step="30" /> s (max 600)</label>
             <label>Layout

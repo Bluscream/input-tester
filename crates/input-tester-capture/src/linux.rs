@@ -156,6 +156,14 @@ impl Hook {
         })
     }
 
+    /// Wakes every device task so it re-applies its grab (used by the failsafe timer).
+    pub(crate) fn notifier(&self) -> Box<dyn Fn() + Send> {
+        let changed = Arc::clone(&self.changed);
+        Box::new(move || {
+            changed.send_replace(());
+        })
+    }
+
     /// An evdev grab has no ordering to restore; nothing to do.
     #[expect(clippy::unused_self, reason = "same signature as the other backends")]
     pub(crate) fn reinstall(&self) {}

@@ -36,6 +36,9 @@ pub struct InputSettings {
     /// Blocking is released by the input backend itself after this many seconds, whatever
     /// else happens (a dead exit key, a hung app). Clamped to [`FAILSAFE_RANGE`].
     pub failsafe_seconds: u32,
+    /// While the test window itself is in front, let ordinary keys through to it (system
+    /// shortcuts stay blocked). Keeps the OS key state accurate. Windows only.
+    pub focus_passthrough: bool,
 }
 
 /// Allowed failsafe timeout, in seconds. The upper bound is a hard limit: a test can never
@@ -52,6 +55,7 @@ impl Default for InputSettings {
             block_keyboard: true,
             block_mouse: true,
             failsafe_seconds: 600,
+            focus_passthrough: true,
         }
     }
 }

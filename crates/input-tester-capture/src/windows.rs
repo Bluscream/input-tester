@@ -14,11 +14,15 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{LPARAM, LRESULT, WPARAM},
-    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Threading::{GetCurrentProcessId, GetCurrentThreadId},
+    },
+    UI::Input::KeyboardAndMouse::GetAsyncKeyState,
     UI::WindowsAndMessaging::{
-        CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG,
-        PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-        WM_APP, WM_QUIT,
+        CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION,
+        KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_EXTENDED, LLKHF_UP, MSG, PostThreadMessageW,
+        SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_QUIT,
     },
 };
 
@@ -56,6 +60,12 @@ impl Hook {
     /// The hook procedures read blocking per event, so there is nothing to push.
     #[expect(clippy::unused_self, reason = "same signature as the other backends")]
     pub(crate) fn blocking_changed(&self) {}
+
+    /// The hook procedures read the shared flags per event: nothing to wake.
+    #[expect(clippy::unused_self, reason = "same signature as the other backends")]
+    pub(crate) fn notifier(&self) -> Box<dyn Fn() + Send> {
+        Box::new(|| {})
+    }
 
     /// Moves the hooks back to the front of the system hook chain.
     pub(crate) fn reinstall(&self) {
@@ -157,7 +167,17 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let down = info.flags & LLKHF_UP == 0;
         let extended = info.flags & LLKHF_EXTENDED != 0;
         let key = input_tester_core::keys::from_windows(info.vkCode, info.scanCode, extended);
-        let swallow = SHARED.on_key(key.map(|k| k.code), down);
+        let mut swallow = SHARED.on_key(key.map(|k| k.code), down);
+        // Ordinary keys may go to our own focused window (which ignores them); system shortcuts
+        // and keys the tester does not know (media, volume) stay swallowed.
+        if swallow
+            && key.is_some()
+            && SHARED.may_pass_to_own_window()
+            && !is_system_shortcut(info)
+            && own_window_in_front()
+        {
+            swallow = false;
+        }
         // Windows tracks key state from what reaches it: a release must follow a press that
         // got through, or the key stays "down" after the test (e.g. the Enter that started it).
         let passed = PASSED_DOWN.get(info.vkCode as usize);
@@ -174,6 +194,37 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
     // SAFETY: forwarding the unmodified arguments to the next hook, as the API requires.
     unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}
+
+const VK_ESCAPE: u32 = 0x1B;
+const VK_TAB: u32 = 0x09;
+const VK_LWIN: u32 = 0x5B;
+const VK_RWIN: u32 = 0x5C;
+const VK_APPS: u32 = 0x5D;
+const VK_SNAPSHOT: u32 = 0x2C;
+const VK_CONTROL: i32 = 0x11;
+
+/// Keys the shell acts on even when another window has focus: Win, anything with Alt held
+/// (Alt+Tab, Alt+Esc, Alt+F4, Alt+Space), Ctrl+Esc, Print Screen, the menu key.
+fn is_system_shortcut(info: &KBDLLHOOKSTRUCT) -> bool {
+    let alt_held = info.flags & LLKHF_ALTDOWN != 0;
+    // Ctrl is never swallowed while our window is in front, so its OS key state is accurate.
+    // SAFETY: no preconditions.
+    let ctrl_held = unsafe { GetAsyncKeyState(VK_CONTROL) } < 0;
+    matches!(info.vkCode, VK_LWIN | VK_RWIN | VK_APPS | VK_SNAPSHOT)
+        || alt_held
+        || (ctrl_held && matches!(info.vkCode, VK_ESCAPE | VK_TAB))
+}
+
+/// Whether the foreground window belongs to this process.
+fn own_window_in_front() -> bool {
+    // SAFETY: plain queries with valid arguments; a null foreground window yields pid 0.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &raw mut pid);
+        !hwnd.is_null() && pid == GetCurrentProcessId()
+    }
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

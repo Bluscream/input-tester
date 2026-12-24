@@ -16,7 +16,7 @@
 use std::{
     sync::{
         Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::Sender,
     },
     time::{Duration, Instant},
@@ -60,6 +60,8 @@ pub enum InputEvent {
 pub struct Blocking {
     pub keyboard: bool,
     pub mouse: bool,
+    /// Let ordinary keys through while the app's own window is in front (Windows).
+    pub focus_passthrough: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -82,6 +84,9 @@ struct Shared {
     ctrl_q: AtomicBool,
     alt_f4: AtomicBool,
     deadline: Mutex<Option<Instant>>,
+    /// Bumped on every arm, so a failsafe timer only acts on the test that started it.
+    arm_id: AtomicU64,
+    focus_passthrough: AtomicBool,
     sink: Mutex<Option<Sender<InputEvent>>>,
     detector: Mutex<ComboDetector>,
 }
@@ -94,6 +99,8 @@ static SHARED: Shared = Shared {
     ctrl_q: AtomicBool::new(false),
     alt_f4: AtomicBool::new(false),
     deadline: Mutex::new(None),
+    arm_id: AtomicU64::new(0),
+    focus_passthrough: AtomicBool::new(false),
     sink: Mutex::new(None),
     detector: Mutex::new(ComboDetector::new()),
 };
@@ -114,14 +121,11 @@ impl Shared {
         *self.deadline.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// Releases everything once the failsafe deadline has passed. Cheap; call on every event.
-    #[cfg_attr(
-        not(any(windows, target_os = "linux")),
-        expect(dead_code, reason = "only real hook backends deliver events")
-    )]
-    fn check_failsafe(&self) {
+    /// Releases everything once the failsafe deadline has passed; returns whether it did.
+    /// Cheap: called on every input event and by the failsafe timer.
+    fn check_failsafe(&self) -> bool {
         if !self.armed.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         let expired = self
             .deadline
@@ -132,6 +136,7 @@ impl Shared {
             self.disarm();
             self.send(InputEvent::Failsafe);
         }
+        expired
     }
 
     /// Called by backends for every key event. Returns whether to swallow it.
@@ -166,6 +171,13 @@ impl Shared {
             self.send(InputEvent::Exit);
         }
         swallow
+    }
+
+    /// Whether a swallowed key may pass to the app's own focused window instead: only while
+    /// still armed (so the key that completed an exit combo stays swallowed) and if enabled.
+    #[cfg(windows)]
+    fn may_pass_to_own_window(&self) -> bool {
+        self.armed.load(Ordering::SeqCst) && self.focus_passthrough.load(Ordering::Relaxed)
     }
 
     /// Backends that decide per mouse event (rather than per device) read it from here.
@@ -234,8 +246,27 @@ impl InputHook {
             .block_keyboard
             .store(blocking.keyboard, Ordering::SeqCst);
         SHARED.block_mouse.store(blocking.mouse, Ordering::SeqCst);
+        SHARED
+            .focus_passthrough
+            .store(blocking.focus_passthrough, Ordering::SeqCst);
         SHARED.armed.store(true, Ordering::SeqCst);
+        let arm_id = SHARED.arm_id.fetch_add(1, Ordering::SeqCst) + 1;
         self.inner.blocking_changed();
+        // Release on time even when no input arrives (the per-event check alone would wait for
+        // the next key) and even if the app's own threads are stuck.
+        let notify = self.inner.notifier();
+        let spawned = std::thread::Builder::new()
+            .name("input-failsafe".into())
+            .spawn(move || {
+                std::thread::sleep(failsafe);
+                if SHARED.arm_id.load(Ordering::SeqCst) == arm_id && SHARED.check_failsafe() {
+                    notify();
+                }
+            });
+        if let Err(e) = spawned {
+            // The per-event check still enforces the deadline.
+            tracing::warn!("failsafe timer not started: {e}");
+        }
         tracing::info!(
             keyboard = blocking.keyboard,
             mouse = blocking.mouse,
@@ -275,4 +306,40 @@ fn release() {
     SHARED.disarm();
     *SHARED.sink.lock().unwrap_or_else(PoisonError::into_inner) = None;
     SHARED.running.store(false, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The shared state is process-wide; this is the only test that touches it.
+    #[test]
+    fn failsafe_releases_only_after_the_deadline() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *SHARED.sink.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+        SHARED.block_keyboard.store(true, Ordering::SeqCst);
+        SHARED.armed.store(true, Ordering::SeqCst);
+
+        *SHARED
+            .deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some(Instant::now() + Duration::from_secs(60));
+        assert!(!SHARED.check_failsafe(), "not yet due");
+        assert!(SHARED.armed.load(Ordering::SeqCst));
+
+        *SHARED
+            .deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now()); // "now" counts as due
+        assert!(SHARED.check_failsafe(), "due: released");
+        assert!(!SHARED.armed.load(Ordering::SeqCst));
+        assert!(!SHARED.block_keyboard.load(Ordering::SeqCst));
+        assert_eq!(rx.try_recv().ok(), Some(InputEvent::Failsafe));
+        assert!(
+            !SHARED.check_failsafe(),
+            "already released: nothing more to do"
+        );
+        release();
+    }
 }
