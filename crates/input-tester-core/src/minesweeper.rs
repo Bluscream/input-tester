@@ -612,6 +612,42 @@ mod tests {
         }
     }
 
+    /// Random play must never panic: a panic on the input thread killed key handling while
+    /// the keyboard stayed locked.
+    #[test]
+    fn random_play_never_panics() {
+        let map = LedMapping::resolve(&koorui_mk104(), Layout::Auto);
+        let codes: Vec<KeyCode> = map.keys.iter().map(|k| k.code).collect();
+        let start = Instant::now();
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for seed in 1..300 {
+            let mut game = Game::new(&map.keys, seed);
+            let mut now = start;
+            for _ in 0..120 {
+                #[allow(clippy::cast_possible_truncation)]
+                let code = codes[(next() % codes.len() as u64) as usize];
+                game.press(code, next() % 4 == 0, now);
+                now += Duration::from_millis(next() % 400);
+                for &c in &codes {
+                    let _ = game.color(c, now);
+                    let _ = game.label(c, now);
+                }
+                let _ = game.view(now);
+                let _ = game.is_animating(now);
+                // Earlier timestamps too (lighting frames computed with an older `now`).
+                for &c in &codes {
+                    let _ = game.color(c, start);
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_first_press_never_wins_on_either_field() {
         let map = LedMapping::resolve(&koorui_mk104(), Layout::Auto);

@@ -210,7 +210,18 @@ impl App {
                 std::thread::spawn(move || {
                     for event in rx {
                         let Some(app) = weak.upgrade() else { break };
-                        app.on_input(event);
+                        // A panic must not end input handling for good (keys would go
+                        // unanswered, and a test would keep input blocked until the
+                        // failsafe). Log it, end any test or game, and keep listening.
+                        let handled =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                app.on_input(event);
+                            }));
+                        if handled.is_err() {
+                            tracing::error!("input handler panicked; ending the test or game");
+                            app.stop_test();
+                            app.stop_game();
+                        }
                     }
                 });
             }
@@ -308,20 +319,10 @@ impl App {
             if inner.game.is_some() {
                 Self::end_game(&mut inner);
             } else {
+                // The keyboard is not locked: the hook observes every key anyway, and while
+                // this window is in front the keys it also receives are ignored.
                 inner.game = Some(Self::new_game(&inner));
-                // Lock the keyboard while playing (keys still reach the game), always with the
-                // failsafe: the input layer releases it on time whatever happens.
-                let failsafe =
-                    Duration::from_secs(u64::from(inner.settings.input.failsafe_seconds));
-                if let Some(hook) = &inner.hook {
-                    let blocking = Blocking {
-                        keyboard: true,
-                        mouse: false,
-                        focus_passthrough: false,
-                    };
-                    hook.arm(blocking, failsafe);
-                }
-                tracing::info!("minesweeper on (keyboard locked)");
+                tracing::info!("minesweeper on");
             }
             self.push_lighting(&inner, Instant::now());
         }
@@ -342,13 +343,9 @@ impl App {
         self.emit();
     }
 
-    /// Ends the game and gives the keyboard back.
     fn end_game(inner: &mut Inner) {
         inner.game = None;
-        if let Some(hook) = &inner.hook {
-            hook.disarm();
-        }
-        tracing::info!("minesweeper off (keyboard released)");
+        tracing::info!("minesweeper off");
     }
 
     /// A new game on a randomly chosen field: the main key block or the number pad.

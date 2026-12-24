@@ -415,6 +415,10 @@ pub fn from_windows(vk: u32, scan: u32, extended: bool) -> Option<&'static KeyDe
         VK_NUMLOCK => return by_code("NumLock"),
         // Low-level hooks have been seen to flag Right Shift as extended; the VK is unambiguous.
         VK_RSHIFT => return by_code("ShiftRight"),
+        // With NumLock on and Shift held, Windows wraps each number-pad key in a fake
+        // Left Shift release/press flagged extended (E0 AA / E0 2A); a real Left Shift is
+        // never extended. Ignoring them keeps Shift held as the user holds it.
+        VK_LSHIFT if extended => return None,
         VK_LSHIFT => return by_code("ShiftLeft"),
         // Media keys often arrive with scan code 0 (consumer-control reports); the VK is reliable.
         0xB1 => return by_code("MediaTrackPrevious"),
@@ -510,6 +514,16 @@ mod tests {
                 Some("ShiftRight")
             );
         }
+    }
+
+    // Regression: Shift+number pad with NumLock on must not drop Shift (fake E0 2A / E0 AA).
+    #[test]
+    fn fake_numpad_shift_is_ignored() {
+        assert_eq!(from_windows(VK_LSHIFT, 0x2A, true).map(|k| k.code.0), None);
+        assert_eq!(
+            from_windows(VK_LSHIFT, 0x2A, false).map(|k| k.code.0),
+            Some("ShiftLeft")
+        );
     }
 
     // Regression: AltGr on German layouts injects a Left Control press with this scan code,

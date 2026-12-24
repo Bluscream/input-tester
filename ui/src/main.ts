@@ -479,7 +479,7 @@ function renderGame(g: GameView | null): void {
   status.dataset["state"] = g.state;
   if (g.field === null) {
     status.textContent =
-      "💣 Minesweeper   ·   press any key on the main block or the number pad to pick your field   ·   keyboard locked   ·   Esc: quit";
+      "💣 Minesweeper   ·   press any key on the main block or the number pad to pick your field   ·   Esc: quit";
     return;
   }
   const face = g.state === "won" ? "😎 You win!" : g.state === "lost" ? "💥 Boom!" : "💣 Minesweeper";

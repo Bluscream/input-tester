@@ -56,11 +56,26 @@ fn load_settings(path: &Path) -> Settings {
 }
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
+    // Release builds have no console, so the log also goes to a file (overwritten per start).
+    let log_path = std::env::temp_dir().join("input-tester.log");
+    let log_file = std::fs::File::create(&log_path).ok();
+    let builder = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
-        .init();
+        .with_ansi(false);
+    match log_file {
+        Some(file) => {
+            use tracing_subscriber::fmt::writer::MakeWriterExt;
+            builder
+                .with_writer(std::io::stderr.and(std::sync::Mutex::new(file)))
+                .init();
+        }
+        None => builder.init(),
+    }
+    tracing::info!(log = %log_path.display(), "logging");
+    // Panics on any thread end up in the log too.
+    std::panic::set_hook(Box::new(|info| tracing::error!("panic: {info}")));
 
     let app = tauri::Builder::default()
         // tao registers raw keyboard input for "device events" by default. With raw keyboard
