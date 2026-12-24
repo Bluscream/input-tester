@@ -46,6 +46,7 @@ pub struct Minesweeper {
     boom: Option<usize>,
     started_at: Option<Instant>,
     rng: u64,
+    field: Field,
 }
 
 /// What the UI shows above the board.
@@ -54,27 +55,57 @@ pub struct Minesweeper {
 pub struct GameView {
     pub state: GameState,
     pub mines_left: i64,
+    /// `None` while the player has not picked a field yet.
+    pub field: Option<Field>,
     pub seconds: u64,
 }
 
 /// The playable keys: plain 1u keys of the four main rows (number row to bottom letter row).
 #[must_use]
-pub fn is_field_key(key: &LayoutKey) -> bool {
+pub fn is_field_key(key: &LayoutKey, field: Field) -> bool {
     let [x, y, w, h] = key.rect;
-    key.testable
-        && (w - 1.0).abs() < 0.01
-        && (h - 1.0).abs() < 0.01
-        && (1.4..=4.6).contains(&y)
-        && x < 13.6
+    match field {
+        Field::Main => {
+            key.testable
+                && (w - 1.0).abs() < 0.01
+                && (h - 1.0).abs() < 0.01
+                && (1.4..=4.6).contains(&y)
+                && x < 13.6
+        }
+        // The number pad below the media row, tall Enter/+ and wide 0 included.
+        Field::Numpad => key.testable && x >= 18.4 && y >= 1.4,
+    }
+}
+
+/// Which part of the keyboard is the minefield.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Field {
+    /// The main block: number row to bottom letter row (48 keys).
+    Main,
+    /// The number pad (17 keys).
+    Numpad,
+}
+
+impl Field {
+    /// A sensible mine count for the field.
+    #[must_use]
+    pub fn mines(self) -> usize {
+        match self {
+            Self::Main => 8,
+            Self::Numpad => 3,
+        }
+    }
 }
 
 impl Minesweeper {
     /// A new game over `keys` (only field keys are used) with `mines` mines; `seed` varies it.
     #[must_use]
-    pub fn new(keys: &[LayoutKey], mines: usize, seed: u64) -> Self {
+    pub fn new(keys: &[LayoutKey], field: Field, seed: u64) -> Self {
+        let mines = field.mines();
         let cells: Vec<Cell> = keys
             .iter()
-            .filter(|k| is_field_key(k))
+            .filter(|k| is_field_key(k, field))
             .map(|k| Cell {
                 code: k.code,
                 centre: (k.rect[0] + k.rect[2] / 2.0, k.rect[1] + k.rect[3] / 2.0),
@@ -107,11 +138,22 @@ impl Minesweeper {
             boom: None,
             started_at: None,
             rng: seed | 1,
+            field,
         }
     }
 
     fn index(&self, code: KeyCode) -> Option<usize> {
         self.cells.iter().position(|c| c.code == code)
+    }
+
+    /// Where the mines are (empty until the first reveal places them). For debug logging.
+    #[must_use]
+    pub fn mine_keys(&self) -> Vec<KeyCode> {
+        self.cells
+            .iter()
+            .filter(|c| c.mine)
+            .map(|c| c.code)
+            .collect()
     }
 
     #[must_use]
@@ -217,6 +259,7 @@ impl Minesweeper {
         GameView {
             state: self.state,
             mines_left: i64::try_from(self.mines).unwrap_or(0) - i64::try_from(flags).unwrap_or(0),
+            field: Some(self.field),
             seconds: self
                 .started_at
                 .map_or(0, |s| end.duration_since(s).as_secs()),
@@ -290,6 +333,104 @@ impl Minesweeper {
     }
 }
 
+/// A game on the keyboard: first both fields are offered, and the first key pressed in one of
+/// them picks it (that press is also the first reveal).
+#[derive(Debug, Clone)]
+pub enum Game {
+    Choosing {
+        main: Box<Minesweeper>,
+        numpad: Box<Minesweeper>,
+    },
+    Playing(Box<Minesweeper>),
+}
+
+impl Game {
+    /// Offers both fields; `seed` varies the mine layout.
+    #[must_use]
+    pub fn new(keys: &[LayoutKey], seed: u64) -> Self {
+        Self::Choosing {
+            main: Box::new(Minesweeper::new(keys, Field::Main, seed)),
+            numpad: Box::new(Minesweeper::new(keys, Field::Numpad, seed.rotate_left(17))),
+        }
+    }
+
+    fn fields(&self) -> impl Iterator<Item = &Minesweeper> {
+        let (a, b) = match self {
+            Self::Choosing { main, numpad } => (Some(main.as_ref()), Some(numpad.as_ref())),
+            Self::Playing(g) => (Some(g.as_ref()), None),
+        };
+        a.into_iter().chain(b)
+    }
+
+    #[must_use]
+    pub fn state(&self) -> GameState {
+        match self {
+            Self::Choosing { .. } => GameState::Playing,
+            Self::Playing(g) => g.state(),
+        }
+    }
+
+    /// Reveals (or with `flag`, flags) the key's cell, picking the field first if needed.
+    /// Returns `true` if anything changed.
+    pub fn press(&mut self, code: KeyCode, flag: bool, now: Instant) -> bool {
+        if let Self::Choosing { main, numpad } = self {
+            // Flags do not pick a field: there is nothing to flag before the first reveal.
+            if flag {
+                return false;
+            }
+            let picked = if main.has_key(code) {
+                std::mem::replace(main, Box::new(Minesweeper::new(&[], Field::Main, 1)))
+            } else if numpad.has_key(code) {
+                std::mem::replace(numpad, Box::new(Minesweeper::new(&[], Field::Numpad, 1)))
+            } else {
+                return false;
+            };
+            *self = Self::Playing(picked);
+        }
+        match self {
+            Self::Playing(g) if flag => g.toggle_flag(code),
+            Self::Playing(g) => g.reveal(code, now),
+            Self::Choosing { .. } => false,
+        }
+    }
+
+    #[must_use]
+    pub fn mine_keys(&self) -> Vec<KeyCode> {
+        match self {
+            Self::Choosing { .. } => Vec::new(),
+            Self::Playing(g) => g.mine_keys(),
+        }
+    }
+
+    #[must_use]
+    pub fn color(&self, code: KeyCode, now: Instant) -> Option<Rgb> {
+        self.fields().find_map(|g| g.color(code, now))
+    }
+
+    #[must_use]
+    pub fn label(&self, code: KeyCode, now: Instant) -> Option<String> {
+        self.fields().find_map(|g| g.label(code, now))
+    }
+
+    #[must_use]
+    pub fn is_animating(&self, now: Instant) -> bool {
+        self.fields().any(|g| g.is_animating(now))
+    }
+
+    #[must_use]
+    pub fn view(&self, now: Instant) -> GameView {
+        match self {
+            Self::Choosing { .. } => GameView {
+                state: GameState::Playing,
+                mines_left: 0,
+                field: None,
+                seconds: 0,
+            },
+            Self::Playing(g) => g.view(now),
+        }
+    }
+}
+
 /// Seconds since `start` (0 without one); a small helper for pulse phases.
 trait ElapsedSince {
     fn elapsed_since_or_zero(&self, start: Option<Instant>) -> f32;
@@ -345,7 +486,58 @@ mod tests {
 
     fn game(seed: u64) -> Minesweeper {
         let map = LedMapping::resolve(&koorui_mk104(), Layout::Auto);
-        Minesweeper::new(&map.keys, 8, seed)
+        Minesweeper::new(&map.keys, Field::Main, seed)
+    }
+
+    #[test]
+    fn the_first_key_pressed_picks_the_field() {
+        let map = LedMapping::resolve(&koorui_mk104(), Layout::Auto);
+        let now = Instant::now();
+        // Both fields are lit while choosing; keys outside both are not.
+        let mut g = Game::new(&map.keys, 9);
+        assert!(
+            g.color(KeyCode("KeyG"), now).is_some() && g.color(KeyCode("Numpad5"), now).is_some()
+        );
+        assert!(g.color(KeyCode("Space"), now).is_none());
+        assert!(
+            !g.press(KeyCode("Space"), false, now),
+            "keys outside both fields do nothing"
+        );
+        assert!(
+            !g.press(KeyCode("Numpad5"), true, now),
+            "a flag does not pick a field"
+        );
+        assert!(g.press(KeyCode("Numpad5"), false, now));
+        assert_eq!(g.view(now).field, Some(Field::Numpad));
+        assert!(
+            g.color(KeyCode("KeyG"), now).is_none(),
+            "the other field goes dark"
+        );
+        assert_eq!(g.mine_keys().len(), 3);
+
+        let mut g = Game::new(&map.keys, 9);
+        g.press(KeyCode("KeyG"), false, now);
+        assert_eq!(g.view(now).field, Some(Field::Main));
+    }
+
+    #[test]
+    fn the_numpad_field_is_playable() {
+        let map = LedMapping::resolve(&koorui_mk104(), Layout::Auto);
+        let mut g = Minesweeper::new(&map.keys, Field::Numpad, 5);
+        assert_eq!(g.cells.len(), 17);
+        assert!(g.has_key(KeyCode("Numpad5")) && g.has_key(KeyCode("NumpadEnter")));
+        assert!(
+            !g.has_key(KeyCode("MediaPlayPause")),
+            "the media row is not part of it"
+        );
+        let now = Instant::now();
+        g.reveal(KeyCode("Numpad5"), now);
+        assert_eq!(g.mine_keys().len(), 3);
+        let safe: Vec<KeyCode> = g.cells.iter().filter(|c| !c.mine).map(|c| c.code).collect();
+        for code in safe {
+            g.reveal(code, now);
+        }
+        assert_eq!(g.state(), GameState::Won);
     }
 
     #[test]

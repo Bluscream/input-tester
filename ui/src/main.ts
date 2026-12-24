@@ -18,7 +18,7 @@ interface KeyView {
   gameLabel: string | null;
 }
 
-interface GameView { state: "playing" | "won" | "lost"; minesLeft: number; seconds: number }
+interface GameView { state: "playing" | "won" | "lost"; minesLeft: number; field: "main" | "numpad" | null; seconds: number }
 
 type DeviceStatus =
   | { state: "disabled" }
@@ -400,11 +400,17 @@ function renderGame(g: GameView | null): void {
   status.hidden = g === null;
   document.body.classList.toggle("playing-game", g !== null);
   if (!g) return;
+  status.dataset["state"] = g.state;
+  if (g.field === null) {
+    status.textContent =
+      "💣 Minesweeper   ·   press any key on the main block or the number pad to pick your field   ·   keyboard locked   ·   Esc: quit";
+    return;
+  }
   const face = g.state === "won" ? "😎 You win!" : g.state === "lost" ? "💥 Boom!" : "💣 Minesweeper";
+  const field = g.field === "numpad" ? "number pad" : "main block";
   const end = g.state === "playing" ? "" : "   ·   Enter: new game";
   status.textContent =
-    `${face}   ·   mines left ${g.minesLeft}   ·   ${g.seconds}s   ·   key: reveal   ·   Shift+key: flag${end}   ·   Esc: quit`;
-  status.dataset["state"] = g.state;
+    `${face}   ·   ${field}   ·   mines left ${g.minesLeft}   ·   ${g.seconds}s   ·   key: reveal   ·   Shift+key: flag${end}   ·   Esc: quit`;
 }
 
 el("app-title").addEventListener("click", () => {

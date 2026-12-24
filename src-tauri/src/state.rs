@@ -30,13 +30,11 @@ use crate::{
 };
 use input_tester_capture::devices::{DeviceEvent, DeviceMonitor};
 use input_tester_core::device::{DeviceId, DeviceKind};
-use input_tester_core::minesweeper::{GameState, GameView, Minesweeper};
+use input_tester_core::minesweeper::{Game, GameState, GameView};
 
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Frame interval while keys fade (~30 fps; also caps the `OpenRGB` update rate).
 const FADE_FRAME: Duration = Duration::from_millis(33);
-/// Mines in the keyboard Minesweeper (48 cells).
-const GAME_MINES: usize = 8;
 /// LED colour of keys outside the minefield while the game is on.
 const GAME_OFF: Rgb = Rgb::new(2, 2, 4);
 /// How long a fully tested device stays on screen before the run moves to the next one.
@@ -71,7 +69,7 @@ struct Inner {
     /// The current (or last finished) guided run over all devices.
     run: Option<Run>,
     /// The Minesweeper easter egg, while it is being played (setup screen only).
-    game: Option<Minesweeper>,
+    game: Option<Game>,
 }
 
 pub struct App {
@@ -313,28 +311,65 @@ impl App {
             if inner.phase == Phase::Testing {
                 return;
             }
-            inner.game = match inner.game {
-                Some(_) => None,
-                None => Some(Self::new_game(&inner)),
-            };
-            tracing::info!(on = inner.game.is_some(), "minesweeper");
+            if inner.game.is_some() {
+                Self::end_game(&mut inner);
+            } else {
+                inner.game = Some(Self::new_game(&inner));
+                // Lock the keyboard while playing (keys still reach the game), always with the
+                // failsafe: the input layer releases it on time whatever happens.
+                let failsafe =
+                    Duration::from_secs(u64::from(inner.settings.input.failsafe_seconds));
+                if let Some(hook) = &inner.hook {
+                    let blocking = Blocking {
+                        keyboard: true,
+                        mouse: false,
+                        focus_passthrough: false,
+                    };
+                    hook.arm(blocking, failsafe);
+                }
+                tracing::info!("minesweeper on (keyboard locked)");
+            }
             self.push_lighting(&inner, Instant::now());
         }
         self.animate();
         self.emit();
     }
 
-    fn new_game(inner: &Inner) -> Minesweeper {
+    /// Ends the game, if one is running (exit combo, failsafe).
+    fn stop_game(&self) {
+        {
+            let mut inner = self.lock();
+            if inner.game.is_none() {
+                return;
+            }
+            Self::end_game(&mut inner);
+            self.push_lighting(&inner, Instant::now());
+        }
+        self.emit();
+    }
+
+    /// Ends the game and gives the keyboard back.
+    fn end_game(inner: &mut Inner) {
+        inner.game = None;
+        if let Some(hook) = &inner.hook {
+            hook.disarm();
+        }
+        tracing::info!("minesweeper off (keyboard released)");
+    }
+
+    /// A new game on a randomly chosen field: the main key block or the number pad.
+    fn new_game(inner: &Inner) -> Game {
         // Seconds-and-nanos of the clock are a fine seed for an easter egg.
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_secs() ^ u64::from(d.subsec_nanos()));
-        Minesweeper::new(&inner.session.mapping().keys, GAME_MINES, seed)
+        tracing::info!("minesweeper: new game, both fields offered");
+        Game::new(&inner.session.mapping().keys, seed)
     }
 
     /// Feeds a key press to the game. Returns `true` if the game took it.
     fn game_key(inner: &mut Inner, code: KeyCode, down: bool) -> bool {
-        let Some(state) = inner.game.as_ref().map(Minesweeper::state) else {
+        let Some(state) = inner.game.as_ref().map(Game::state) else {
             return false;
         };
         if !down {
@@ -347,16 +382,20 @@ impl App {
             .iter()
             .any(|k| k.0 == "ShiftLeft" || k.0 == "ShiftRight");
         match code.0 {
-            "Escape" => inner.game = None,
+            "Escape" => Self::end_game(inner),
             "Enter" | "F2" if state != GameState::Playing => {
                 inner.game = Some(Self::new_game(inner));
             }
             _ => {
+                tracing::debug!(key = code.0, shift, held = ?inner.session.held(), "minesweeper: move");
                 if let Some(game) = inner.game.as_mut() {
-                    if shift {
-                        game.toggle_flag(code);
-                    } else {
-                        game.reveal(code, now);
+                    let had_mines = !game.mine_keys().is_empty();
+                    game.press(code, shift, now);
+                    if !had_mines {
+                        tracing::debug!(mines = ?game.mine_keys(), "minesweeper: mines placed");
+                    }
+                    if game.state() != state {
+                        tracing::info!(state = ?game.state(), "minesweeper: game over");
                     }
                 }
             }
@@ -485,8 +524,9 @@ impl App {
         match event {
             InputEvent::Key { code, down } => self.on_key(code, down),
             InputEvent::Failsafe => {
-                tracing::warn!("failsafe timeout reached; ending the test");
+                tracing::warn!("failsafe timeout reached; ending the test or game");
                 self.stop_test();
+                self.stop_game();
             }
             InputEvent::Skip => {
                 tracing::info!("Alt+S: skip device");
@@ -505,7 +545,8 @@ impl App {
                 match action {
                     Some(ExitAction::StopTest) => self.stop_test(),
                     Some(ExitAction::Quit) => self.quit(),
-                    None => {}
+                    // Outside a test, an exit combo ends the game (if one is running).
+                    None => self.stop_game(),
                 }
             }
         }
