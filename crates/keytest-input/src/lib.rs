@@ -3,8 +3,14 @@
 //! One hook per process. Events go to the [`Sender`] given to [`InputHook::start`]; blocking
 //! and exit combos can be changed while it runs. Dropping the hook removes it.
 //!
-//! Backends: Windows low-level hooks (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`). Other platforms
-//! return [`InputError::Unsupported`]; the app then reads keys from its own window instead.
+//! Backends:
+//! - Windows: low-level hooks (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`).
+//! - Linux: evdev devices under `/dev/input`, blocked with an exclusive grab (`EVIOCGRAB`).
+//!   Works under Wayland and X11 alike; needs read access to the devices (`input` group).
+//! - Elsewhere: [`InputError::Unsupported`]; the app reads keys from its own window instead.
+//!
+//! An exit combo always releases blocking inside the backend itself, so it still frees the
+//! machine if the app stops responding.
 
 use std::sync::{
     Mutex, PoisonError,
@@ -22,9 +28,14 @@ mod windows;
 #[cfg(windows)]
 use windows as backend;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as backend;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod unsupported;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 use unsupported as backend;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,11 +86,13 @@ static SHARED: Shared = Shared {
 };
 
 #[cfg_attr(
-    not(windows),
+    not(any(windows, target_os = "linux")),
     expect(dead_code, reason = "only real hook backends call into Shared")
 )]
 impl Shared {
     /// Called by backends for every key event. Returns whether to swallow it.
+    ///
+    /// An exit combo clears blocking here, before the app even hears about it.
     fn on_key(&self, code: Option<KeyCode>, down: bool) -> bool {
         let combos = ExitCombos {
             ctrl_q: self.ctrl_q.load(Ordering::Relaxed),
@@ -90,6 +103,11 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .on_key(code, down, combos);
+        if exit {
+            self.block_keyboard.store(false, Ordering::SeqCst);
+            self.block_mouse.store(false, Ordering::SeqCst);
+            tracing::info!("exit combo pressed; input blocking released");
+        }
         let sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(sink) = sink.as_ref() {
             // A closed receiver means the app is shutting down; nothing left to notify.
@@ -100,11 +118,23 @@ impl Shared {
                 let _ = sink.send(InputEvent::Exit);
             }
         }
-        self.block_keyboard.load(Ordering::Relaxed)
+        // Swallow the key that completed the combo too, but nothing after it.
+        exit || self.block_keyboard.load(Ordering::Relaxed)
     }
 
+    /// Backends that decide per mouse event (rather than per device) read it from here.
+    #[cfg(windows)]
     fn swallow_mouse(&self) -> bool {
         self.block_mouse.load(Ordering::Relaxed)
+    }
+
+    /// Backends that apply blocking per device (rather than per event) read it from here.
+    #[cfg(target_os = "linux")]
+    fn blocking(&self) -> Blocking {
+        Blocking {
+            keyboard: self.block_keyboard.load(Ordering::SeqCst),
+            mouse: self.block_mouse.load(Ordering::SeqCst),
+        }
     }
 }
 
@@ -146,6 +176,7 @@ impl InputHook {
             .block_keyboard
             .store(blocking.keyboard, Ordering::SeqCst);
         SHARED.block_mouse.store(blocking.mouse, Ordering::SeqCst);
+        self.inner.blocking_changed();
         tracing::info!(
             keyboard = blocking.keyboard,
             mouse = blocking.mouse,

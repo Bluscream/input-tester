@@ -47,6 +47,10 @@ impl Hook {
         }
     }
 
+    /// The hook procedures read blocking per event, so there is nothing to push.
+    #[expect(clippy::unused_self, reason = "same signature as the other backends")]
+    pub(crate) fn blocking_changed(&self) {}
+
     pub(crate) fn stop(&mut self) {
         // SAFETY: posting a message to a thread id has no memory-safety preconditions; a stale
         // id merely fails, which is fine during shutdown.
