@@ -167,8 +167,22 @@ body[data-phase="testing"] .workspace { grid-template-columns: 1fr; }
 .visual .btn.tested, .visual .trigger.tested .frame { stroke: var(--accent); stroke-width: 3; }
 .visual .btn.pressed { fill: var(--held); stroke: var(--held); }
 .visual .btn.absent, .visual .absent .frame { opacity: 0.25; stroke-dasharray: 4 3; }
-.visual .face .a.tested { stroke: #22c55e; } .visual .face .b.tested { stroke: #ef4444; }
-.visual .face .x.tested { stroke: #3b82f6; } .visual .face .y.tested { stroke: #eab308; }
+/* Face buttons in each family's colours (outline once tested). */
+.visual .face.xb .s.tested { stroke: #22c55e; } .visual .face.xb .e.tested { stroke: #ef4444; }
+.visual .face.xb .w.tested { stroke: #3b82f6; } .visual .face.xb .n.tested { stroke: #eab308; }
+.visual .face.ps .n.tested { stroke: #2dd4bf; } .visual .face.ps .e.tested { stroke: #f43f5e; }
+.visual .face.ps .s.tested { stroke: #60a5fa; } .visual .face.ps .w.tested { stroke: #e879f9; }
+.visual .face.nin .tested { stroke: var(--accent); }
+.visual.playstation .body, .visual.steam .body { fill: color-mix(in srgb, var(--panel) 85%, #fff); }
+.visual .guide + text.small { font-size: 11px; }
+.visual .touchpad { fill: color-mix(in srgb, var(--bg) 70%, var(--panel)); }
+.visual .trackpad .dot { fill: var(--held); }
+.visual .pad .btn { stroke-width: 1.5; }
+/* mouse */
+.visual.mouse .arrow { fill: var(--line); transition: fill 80ms; }
+.visual.mouse .arrow.on { fill: var(--held); }
+.visual.mouse .vector { stroke: var(--held); stroke-width: 3; stroke-linecap: round; }
+.visual.mouse .motion .thumb { fill: var(--held); }
 .visual .fill { fill: var(--held); opacity: 0.8; }
 .visual .trigger.tested .fill { fill: var(--accent); }
 .visual .stick.swept .well, .visual .rim.swept .tyre, .visual .pedal.swept .frame { stroke: var(--accent); stroke-width: 3; }

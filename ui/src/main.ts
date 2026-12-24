@@ -1,7 +1,7 @@
 // UI for Input Tester. Renders the backend's `snapshot` events; never holds state
 // of its own beyond the last snapshot.
 
-import { renderGamepad, renderJoystick, renderWheel } from "./visuals.js";
+import { padStyle, renderGamepad, renderJoystick, renderMouse, renderWheel } from "./visuals.js";
 
 type Rgb = string; // "#rrggbb"
 
@@ -231,8 +231,12 @@ function renderDeviceList(s: Snapshot): void {
 
 function renderVisual(d: DeviceView): void {
   const box = el("device-visual");
-  const draw = { gamepad: renderGamepad, wheel: renderWheel, joystick: renderJoystick }[d.info.kind as "gamepad" | "wheel" | "joystick"] as
-    ((c: HTMLElement, v: DeviceView) => void) | undefined;
+  const draw: ((c: HTMLElement, v: DeviceView) => void) | undefined = {
+    gamepad: (c: HTMLElement, v: DeviceView) => renderGamepad(c, v, padStyle(v.info)),
+    mouse: renderMouse,
+    wheel: (c: HTMLElement, v: DeviceView) => renderWheel(c, v),
+    joystick: renderJoystick,
+  }[d.info.kind as "gamepad" | "mouse" | "wheel" | "joystick"];
   box.hidden = !draw;
   if (draw) draw(box, d);
 }
