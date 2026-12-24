@@ -10,8 +10,13 @@ use serde::Serialize;
 /// Key presses come from the keyboard hook, which cannot tell keyboards apart anyway.
 const FALLBACK_KEYBOARD: &str = "kbd:any";
 
+/// The "All combined" entry: shows every device's inputs at once. Not a real device.
+const COMBINED: &str = "all";
+const COMBINED_BACKEND: &str = "combined";
+
 pub struct Devices {
     fallback: DeviceState,
+    combined: DeviceState,
     map: BTreeMap<DeviceId, DeviceState>,
     /// What the user picked; `None` (or a device that went away) means "pick a default".
     picked: Option<DeviceId>,
@@ -45,8 +50,21 @@ impl Devices {
             &[],
             &[],
         );
+        let combined = DeviceState::new(
+            DeviceInfo {
+                id: DeviceId(COMBINED.to_owned()),
+                kind: DeviceKind::Other,
+                name: "All combined".to_owned(),
+                backend: COMBINED_BACKEND,
+                vendor_id: None,
+                product_id: None,
+            },
+            &[],
+            &[],
+        );
         Self {
             fallback,
+            combined,
             map: BTreeMap::new(),
             picked: None,
             names: Vec::new(),
@@ -140,9 +158,27 @@ impl Devices {
         fallback.into_iter().chain(real)
     }
 
+    /// Everything in the list: "All combined" first, then the visible devices.
+    fn listed(&self) -> impl Iterator<Item = &DeviceState> {
+        std::iter::once(&self.combined).chain(self.visible())
+    }
+
+    /// Whether "All combined" is selected.
+    pub fn combined_selected(&self) -> bool {
+        self.selected().info.backend == COMBINED_BACKEND
+    }
+
+    /// `(tested, total)` summed over every visible non-keyboard device.
+    pub fn devices_progress(&self) -> (usize, usize) {
+        self.visible()
+            .filter(|d| d.info.kind != DeviceKind::Keyboard)
+            .map(DeviceState::progress)
+            .fold((0, 0), |(d, t), (dd, tt)| (d + dd, t + tt))
+    }
+
     pub fn select(&mut self, id: &str) -> bool {
         let id = DeviceId(id.to_owned());
-        let known = self.visible().any(|d| d.info.id == id);
+        let known = self.listed().any(|d| d.info.id == id);
         if known {
             self.picked = Some(id);
         }
@@ -152,6 +188,11 @@ impl Devices {
     /// The device being shown and tested: the user's pick while it is visible, else the
     /// `OpenRGB`-lit keyboard, else any keyboard, else the first device.
     pub fn selected(&self) -> &DeviceState {
+        if let Some(id) = &self.picked
+            && let Some(dev) = self.listed().find(|d| &d.info.id == id)
+        {
+            return dev;
+        }
         let visible: Vec<&DeviceState> = self.visible().collect();
         let named = |d: &&DeviceState| {
             self.names
@@ -159,10 +200,9 @@ impl Devices {
                 .any(|(v, p, _)| (Some(*v), Some(*p)) == (d.info.vendor_id, d.info.product_id))
         };
         let keyboard = |d: &&DeviceState| d.info.kind == DeviceKind::Keyboard;
-        self.picked
-            .as_ref()
-            .and_then(|id| visible.iter().find(|d| &d.info.id == id))
-            .or_else(|| visible.iter().find(|d| keyboard(d) && named(d)))
+        visible
+            .iter()
+            .find(|d| keyboard(d) && named(d))
             .or_else(|| visible.iter().find(|d| keyboard(d)))
             .or_else(|| visible.first())
             .copied()
@@ -201,7 +241,7 @@ impl Devices {
                 hidden,
             }
         };
-        let mut out: Vec<DeviceView> = self.visible().map(|s| view(s, false)).collect();
+        let mut out: Vec<DeviceView> = self.listed().map(|s| view(s, false)).collect();
         if include_hidden {
             out.extend(
                 self.map
@@ -251,7 +291,11 @@ mod tests {
     #[test]
     fn fallback_keyboard_only_without_real_keyboards() {
         let mut d = Devices::new(&[]);
-        assert_eq!(d.views(false).len(), 1);
+        assert_eq!(
+            d.views(false).len(),
+            2,
+            "All combined + the fallback keyboard"
+        );
         assert_eq!(d.selected().info.id.0, FALLBACK_KEYBOARD);
         d.apply(kbd("usb:320f:505b", 0x320F, 0x505B, "RGB Keyboard"));
         let ids: Vec<String> = d
@@ -259,7 +303,7 @@ mod tests {
             .iter()
             .map(|v| v.state.info.id.0.clone())
             .collect();
-        assert_eq!(ids, ["usb:320f:505b"]);
+        assert_eq!(ids, [COMBINED, "usb:320f:505b"]);
     }
 
     #[test]
@@ -278,12 +322,32 @@ mod tests {
     }
 
     #[test]
+    fn all_combined_is_listed_first_but_never_tested_in_a_run() {
+        let mut d = Devices::new(&[]);
+        d.apply(kbd("usb:320f:505b", 0x320F, 0x505B, "RGB Keyboard"));
+        let ids: Vec<String> = d
+            .views(false)
+            .iter()
+            .map(|v| v.state.info.id.0.clone())
+            .collect();
+        assert_eq!(ids, [COMBINED, "usb:320f:505b"]);
+        assert_eq!(
+            d.selected().info.id.0,
+            "usb:320f:505b",
+            "not selected by default"
+        );
+        assert!(d.select(COMBINED));
+        assert!(d.combined_selected());
+        assert!(d.run_queue().iter().all(|(id, _, _)| id.0 != COMBINED));
+    }
+
+    #[test]
     fn hidden_devices_leave_the_list_and_the_selection() {
         let mut d = Devices::new(&["usb:04d9:1702".to_owned()]);
         d.apply(kbd("usb:04d9:1702", 0x04D9, 0x1702, "USB Keyboard"));
         d.apply(kbd("usb:320f:505b", 0x320F, 0x505B, "RGB Keyboard"));
-        assert_eq!(d.views(false).len(), 1);
-        assert_eq!(d.views(true).len(), 2);
+        assert_eq!(d.views(false).len(), 2, "All combined + the KOORUI");
+        assert_eq!(d.views(true).len(), 3);
         assert!(
             !d.select("usb:04d9:1702"),
             "hidden devices cannot be selected"

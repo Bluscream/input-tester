@@ -191,6 +191,18 @@ body[data-phase="testing"] .workspace { grid-template-columns: 1fr; }
 .visual .mark { fill: var(--held); }
 .visual .grid { stroke: var(--line); stroke-dasharray: 4 4; }
 .visual.joystick .thumb { fill: var(--held); }
+/* "All combined" */
+.combined { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; }
+.combined-card { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg); }
+.combined-card:first-child { grid-column: 1 / -1; }
+.combined-card h3 { font-size: 13px; margin: 0 0 6px; color: var(--text); }
+.combined-card h3.done { color: var(--accent); }
+.combined-card h3.done::after { content: " ✓"; }
+.combined-card .buttons { gap: 4px; }
+.combined-card .btn-chip { min-width: 0; padding: 3px 7px; font-size: 11px; }
+.axes.mini { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 6px; margin-top: 6px; }
+.axis.mini { font-size: 11px; }
+.axis.mini .track { height: 9px; }
 .run-summary { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 16px; margin-bottom: 16px; }
 .run-summary h2 { font-size: 15px; margin: 0 0 6px; }
 .run-summary ul { margin: 0; padding-left: 0; list-style: none; }
