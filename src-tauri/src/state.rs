@@ -252,12 +252,6 @@ impl App {
 
     /// The selected device's `(tested, total)`: key session for keyboards, controls otherwise.
     fn current_progress(inner: &Inner) -> (usize, usize) {
-        if inner.devices.combined_selected() {
-            // "All combined": keys plus every other device's controls.
-            let (kd, kt) = inner.session.progress();
-            let (dd, dt) = inner.devices.devices_progress();
-            return (kd + dd, kt + dt);
-        }
         inner
             .devices
             .selected_progress()

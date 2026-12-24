@@ -80,6 +80,13 @@ function el<T extends HTMLElement>(id: string): T {
   return node as T;
 }
 
+function make<K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", text = ""): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text) node.textContent = text;
+  return node;
+}
+
 const board = el<HTMLDivElement>("board");
 const form = el<HTMLFormElement>("settings");
 let current: Snapshot | null = null;
@@ -124,8 +131,7 @@ function buildBoard(keys: KeyView[]): void {
   board.style.setProperty("--cols", String(width));
   board.style.aspectRatio = `${width} / ${height}`;
   for (const k of keys) {
-    const node = document.createElement("div");
-    node.className = "key";
+    const node = make("div", "key");
     // The volume knob: its click is play/pause, flanked by volume down/up.
     if (k.code === "MediaPlayPause") node.classList.add("knob");
     const [x, y, w, h] = k.rect;
@@ -134,9 +140,7 @@ function buildBoard(keys: KeyView[]): void {
     node.style.width = `${(w / width) * 100}%`;
     node.style.height = `${(h / height) * 100}%`;
     node.title = `${k.name} (${k.code})${k.led === null ? "" : ` · LED ${k.led}`}`;
-    const label = document.createElement("span");
-    label.textContent = legend(k.name);
-    node.append(label);
+    node.append(make("span", "", legend(k.name)));
     board.append(node);
     keyNodes.set(k.code, node);
   }
@@ -164,7 +168,7 @@ function renderBoard(keys: KeyView[], game: boolean): void {
   }
 }
 
-// ---- devices ----
+// ---- helpers ----
 
 const KIND_ICON: Record<DeviceKind, string> = {
   keyboard: "⌨", mouse: "🖱", gamepad: "🎮", wheel: "🛞", joystick: "🕹", other: "◻",
@@ -174,30 +178,46 @@ function hex4(n: number | null): string {
   return n === null ? "????" : n.toString(16).toUpperCase().padStart(4, "0");
 }
 
+function countBits(n: number): number {
+  let c = 0;
+  for (let v = n >>> 0; v; v >>>= 1) c += v & 1;
+  return c;
+}
+
+/** Keyboard key progress: presses are not attributed to a keyboard, so all share one board. */
+function keyProgress(s: Snapshot): [number, number] {
+  const testable = s.keys.filter((k) => k.testable);
+  return [testable.filter((k) => k.tested).length, testable.length];
+}
+
+// ---- device list (sidebar): scrolls to and highlights a card ----
+
 interface DeviceRow {
   li: HTMLLIElement; button: HTMLButtonElement; hide: HTMLButtonElement;
   icon: HTMLSpanElement; name: HTMLSpanElement; prog: HTMLSpanElement; sub: HTMLSpanElement;
 }
 const deviceRows = new Map<string, DeviceRow>();
 
+/** The card that shows a device: all keyboards share the keyboard card. */
+function cardFor(id: string, kind: DeviceKind): HTMLElement | undefined {
+  return kind === "keyboard" ? el("kb-card") : deviceCards.get(id)?.root;
+}
+
 function deviceRow(id: string): DeviceRow {
   const existing = deviceRows.get(id);
   if (existing) return existing;
-  const li = document.createElement("li");
-  const button = document.createElement("button");
+  const li = make("li");
+  const button = make("button", "dev-select");
   button.type = "button";
-  button.className = "dev-select";
-  const hide = document.createElement("button");
+  const hide = make("button", "dev-hide");
   hide.type = "button";
-  hide.className = "dev-hide";
-  const span = (cls: string): HTMLSpanElement => {
-    const s = document.createElement("span");
-    s.className = cls;
-    return s;
-  };
-  const row = { li, button, hide, icon: span("dev-icon"), name: span("dev-name"), prog: span("dev-progress"), sub: span("dev-sub") };
+  const row = { li, button, hide, icon: make("span", "dev-icon"), name: make("span", "dev-name"), prog: make("span", "dev-progress"), sub: make("span", "dev-sub") };
   button.append(row.icon, row.name, row.prog, row.sub);
-  button.addEventListener("click", () => { invoke("select_device", { id }).catch(console.error); });
+  button.addEventListener("click", () => {
+    invoke("select_device", { id }).catch(console.error);
+    const d = current?.devices.find((v) => v.info.id === id);
+    if (d) cardFor(id, d.info.kind)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
   hide.addEventListener("click", () => {
     invoke("set_device_hidden", { id, hidden: !li.classList.contains("is-hidden") }).catch(console.error);
   });
@@ -211,23 +231,19 @@ function deviceRow(id: string): DeviceRow {
 function renderDeviceList(s: Snapshot): void {
   const list = el<HTMLUListElement>("device-list");
   const seen = new Set<string>();
+  const [kd, kt] = keyProgress(s);
   s.devices.forEach((d, i) => {
     seen.add(d.info.id);
     const r = deviceRow(d.info.id);
     r.button.setAttribute("aria-current", String(d.info.id === s.selected));
     r.button.title = `${d.info.name}\n${d.info.backend} · ${hex4(d.info.vendorId)}:${hex4(d.info.productId)}`;
-    r.icon.textContent = d.info.backend === "combined" ? "▦" : KIND_ICON[d.info.kind];
+    r.icon.textContent = KIND_ICON[d.info.kind];
     r.name.textContent = d.info.name;
-    r.prog.textContent = d.info.kind === "keyboard" ? "" : `${d.done}/${d.total}`;
+    r.prog.textContent = d.info.kind === "keyboard" ? `${kd}/${kt}` : `${d.done}/${d.total}`;
     r.sub.textContent = `${d.info.kind} · ${d.info.backend}`;
     r.li.classList.toggle("is-hidden", d.hidden);
     // The stand-in keyboard is not a real device; it cannot be hidden.
-    // Stand-in entries (fallback keyboard, "All combined") are not devices; no hiding.
-    r.hide.hidden = d.info.backend === "hook" || d.info.backend === "combined";
-    if (d.info.backend === "combined") {
-      r.sub.textContent = "every device at once";
-      r.prog.textContent = ""; // it has no controls of its own
-    }
+    r.hide.hidden = d.info.backend === "hook";
     r.hide.textContent = d.hidden ? "↺" : "×";
     r.hide.title = d.hidden ? "Show this device again" : "Hide this device";
     if (list.children[i] !== r.li) list.insertBefore(r.li, list.children[i] ?? null);
@@ -243,154 +259,134 @@ function renderDeviceList(s: Snapshot): void {
   }
 }
 
-function countBits(n: number): number {
-  let c = 0;
-  for (let v = n >>> 0; v; v >>>= 1) c += v & 1;
-  return c;
+// ---- device cards (mice, controllers, wheels, joysticks) ----
+
+interface DeviceCard {
+  root: HTMLElement; title: HTMLSpanElement; prog: HTMLSpanElement;
+  visual: HTMLDivElement; stats: HTMLDivElement; buttons: HTMLDivElement; axesTitle: HTMLHeadingElement; axes: HTMLDivElement;
+}
+const deviceCards = new Map<string, DeviceCard>();
+
+function deviceCard(id: string): DeviceCard {
+  const existing = deviceCards.get(id);
+  if (existing) return existing;
+  const root = make("article", "card");
+  const head = make("header", "card-head");
+  const card: DeviceCard = {
+    root,
+    title: make("span", "card-title"),
+    prog: make("span", "card-prog"),
+    visual: make("div", "device-visual"),
+    stats: make("div", "stats"),
+    buttons: make("div", "buttons"),
+    axesTitle: make("h3", "", "Axes"),
+    axes: make("div", "axes"),
+  };
+  head.append(card.title, card.prog);
+  // Clicking a card selects that device (where a Full Test starts).
+  root.addEventListener("click", () => { invoke("select_device", { id }).catch(console.error); });
+  root.append(head, card.visual, card.stats, make("h3", "", "Buttons"), card.buttons, card.axesTitle, card.axes);
+  deviceCards.set(id, card);
+  return card;
 }
 
-function renderVisual(d: DeviceView): void {
-  const box = el("device-visual");
-  const draw: ((c: HTMLElement, v: DeviceView) => void) | undefined = {
-    gamepad: (c: HTMLElement, v: DeviceView) => renderGamepad(c, v, padStyle(v.info)),
-    mouse: renderMouse,
-    wheel: (c: HTMLElement, v: DeviceView) => renderWheel(c, v),
-    joystick: renderJoystick,
-  }[d.info.kind as "gamepad" | "mouse" | "wheel" | "joystick"];
-  box.hidden = !draw;
-  if (draw) draw(box, d);
-}
+const DRAW: Partial<Record<DeviceKind, (c: HTMLElement, v: DeviceView) => void>> = {
+  gamepad: (c, v) => renderGamepad(c, v, padStyle(v.info)),
+  mouse: renderMouse,
+  wheel: (c, v) => renderWheel(c, v),
+  joystick: renderJoystick,
+};
 
-function renderDevicePanel(d: DeviceView): void {
-  renderVisual(d);
-  const stats = el("mouse-stats");
-  stats.hidden = d.info.kind !== "mouse";
-  if (d.info.kind === "mouse") {
-    stats.innerHTML = "";
-    for (const [label, value] of [["Moved X", d.motion[0]], ["Moved Y", d.motion[1]], ["Scroll ↕", d.scroll[0]], ["Scroll ↔", d.scroll[1]]] as const) {
-      const span = document.createElement("span");
-      const b = document.createElement("b");
-      b.textContent = String(value);
-      span.append(`${label} `, b);
-      stats.append(span);
-    }
-  }
-  const buttons = el("buttons");
-  const names = Object.keys(d.buttons);
-  buttons.replaceChildren(...names.map((n) => {
-    const st = d.buttons[n];
-    const chip = document.createElement("div");
-    chip.className = "btn-chip";
-    // Analog buttons (triggers) show how much of their travel has been covered so far.
-    const travel = st?.travel;
-    const pct = travel ? Math.round((countBits(travel.coverage >>> 0) / AXIS_BINS) * 100) : null;
-    chip.textContent = pct !== null && !st?.tested ? `${n} ${pct}%` : n;
-    chip.classList.toggle("pressed", st?.pressed === true);
-    chip.classList.toggle("tested", st?.tested === true);
-    return chip;
-  }));
-  if (names.length === 0) buttons.textContent = "Press a button to list it.";
-  const axes = el("axes");
-  const axisNames = Object.keys(d.axes);
-  el("axes-title").hidden = axisNames.length === 0 && d.info.kind === "mouse";
-  axes.replaceChildren(...axisNames.map((n) => {
-    const a = d.axes[n];
-    const wrap = document.createElement("div");
-    wrap.className = "axis";
-    if (!a) return wrap;
-    // Map −1…1 (bipolar) or 0…1 onto 0…100 % of the track.
-    const pos = (v: number): number => (a.bipolar ? (v + 1) / 2 : Math.max(v, 0)) * 100;
-    wrap.classList.toggle("tested", axisTested(a));
-    const reached = countBits(a.coverage >>> 0);
-    const label = document.createElement("div");
-    label.className = "name";
-    label.textContent = `${n}  ${a.value.toFixed(2)}  ·  ${Math.round((reached / AXIS_BINS) * 100)}% covered`;
-    const track = document.createElement("div");
-    track.className = "track";
-    // One segment per coverage bin, lit once reached; a gap is a part never reached.
-    for (let i = 0; i < AXIS_BINS; i++) {
-      if (!((a.coverage >>> i) & 1)) continue;
-      const seg = document.createElement("div");
-      seg.className = "seen";
-      seg.style.left = `${(i / AXIS_BINS) * 100}%`;
-      seg.style.width = `${100 / AXIS_BINS}%`;
-      track.append(seg);
-    }
-    const val = document.createElement("div");
-    val.className = "val";
-    val.style.left = `${pos(a.value)}%`;
-    track.append(val);
-    wrap.append(label, track);
-    return wrap;
-  }));
-  if (axisNames.length === 0 && d.info.kind !== "mouse") axes.textContent = "Move a stick, trigger or pedal to list it.";
-}
-
-// ---- "All combined": every device's inputs in one grid ----
-
-function chip(text: string, pressed: boolean, tested: boolean): HTMLDivElement {
-  const c = document.createElement("div");
-  c.className = "btn-chip";
-  c.textContent = text;
-  c.classList.toggle("pressed", pressed);
-  c.classList.toggle("tested", tested);
-  return c;
-}
-
-function miniAxis(name: string, a: AxisState): HTMLDivElement {
-  const wrap = document.createElement("div");
-  wrap.className = "axis mini";
+function axisRow(name: string, a: AxisState): HTMLElement {
+  const wrap = make("div", "axis");
   wrap.classList.toggle("tested", axisTested(a));
-  const label = document.createElement("div");
-  label.className = "name";
-  label.textContent = name;
-  const track = document.createElement("div");
-  track.className = "track";
+  const pct = Math.round((countBits(a.coverage >>> 0) / AXIS_BINS) * 100);
+  wrap.append(make("div", "name", `${name}  ${a.value.toFixed(2)}  ·  ${pct}% covered`));
+  const track = make("div", "track");
+  // One segment per coverage bin, lit once reached; a gap is a part never reached.
   for (let i = 0; i < AXIS_BINS; i++) {
     if (!((a.coverage >>> i) & 1)) continue;
-    const seg = document.createElement("div");
-    seg.className = "seen";
+    const seg = make("div", "seen");
     seg.style.left = `${(i / AXIS_BINS) * 100}%`;
     seg.style.width = `${100 / AXIS_BINS}%`;
     track.append(seg);
   }
-  const val = document.createElement("div");
-  val.className = "val";
+  const val = make("div", "val");
   val.style.left = `${(a.bipolar ? (a.value + 1) / 2 : Math.max(a.value, 0)) * 100}%`;
   track.append(val);
-  wrap.append(label, track);
+  wrap.append(track);
   return wrap;
 }
 
-function card(title: string, done: number, total: number, body: HTMLElement[]): HTMLElement {
-  const c = document.createElement("section");
-  c.className = "combined-card";
-  const h = document.createElement("h3");
-  h.textContent = `${title}  ${done}/${total}`;
-  h.classList.toggle("done", total > 0 && done === total);
-  c.append(h, ...body);
-  return c;
+function renderDeviceCard(card: DeviceCard, d: DeviceView): void {
+  card.title.textContent = `${KIND_ICON[d.info.kind]} ${d.info.name}`;
+  card.prog.textContent = `${d.done} / ${d.total}`;
+  card.root.classList.toggle("done", d.total > 0 && d.done === d.total);
+  card.root.dataset["kind"] = d.info.kind;
+  const draw = DRAW[d.info.kind];
+  card.visual.hidden = !draw;
+  if (draw) draw(card.visual, d);
+  card.stats.hidden = d.info.kind !== "mouse";
+  if (d.info.kind === "mouse") {
+    card.stats.replaceChildren(...([["Moved X", d.motion[0]], ["Moved Y", d.motion[1]], ["Scroll ↕", d.scroll[0]], ["Scroll ↔", d.scroll[1]]] as const)
+      .map(([label, value]) => {
+        const span = make("span", "", `${label} `);
+        span.append(make("b", "", String(value)));
+        return span;
+      }));
+  }
+  const names = Object.keys(d.buttons);
+  card.buttons.replaceChildren(...names.map((n) => {
+    const st = d.buttons[n];
+    // Analog buttons (triggers) show how much of their travel has been covered so far.
+    const travel = st?.travel;
+    const pct = travel ? Math.round((countBits(travel.coverage >>> 0) / AXIS_BINS) * 100) : null;
+    const chip = make("div", "btn-chip", pct !== null && !st?.tested ? `${n} ${pct}%` : n);
+    chip.classList.toggle("pressed", st?.pressed === true);
+    chip.classList.toggle("tested", st?.tested === true);
+    return chip;
+  }));
+  if (names.length === 0) card.buttons.textContent = "Press a button to list it.";
+  const axes = Object.entries(d.axes);
+  card.axesTitle.hidden = axes.length === 0 && d.info.kind === "mouse";
+  card.axes.replaceChildren(...axes.map(([n, a]) => axisRow(n, a)));
+  if (axes.length === 0 && d.info.kind !== "mouse") card.axes.textContent = "Move a stick, trigger or pedal to list it.";
 }
 
-function renderCombined(s: Snapshot): void {
-  const cards: HTMLElement[] = [];
-  // The keyboard's keys (presses are not attributed to a specific keyboard).
-  const keys = document.createElement("div");
-  keys.className = "buttons";
-  keys.append(...s.keys.filter((k) => k.testable).map((k) => chip(legend(k.name), k.held, k.tested)));
-  const keyDone = s.keys.filter((k) => k.testable && k.tested).length;
-  cards.push(card(`${KIND_ICON.keyboard} Keyboard`, keyDone, s.keys.filter((k) => k.testable).length, [keys]));
-  for (const d of s.devices) {
-    if (d.info.kind === "keyboard" || d.info.backend === "combined" || d.hidden) continue;
-    const buttons = document.createElement("div");
-    buttons.className = "buttons";
-    buttons.append(...Object.entries(d.buttons).map(([n, b]) => chip(n, b.pressed, b.tested)));
-    const axes = document.createElement("div");
-    axes.className = "axes mini";
-    axes.append(...Object.entries(d.axes).map(([n, a]) => miniAxis(n, a)));
-    cards.push(card(`${KIND_ICON[d.info.kind]} ${d.info.name}`, d.done, d.total, [buttons, axes]));
+/// Keeps one card per visible non-keyboard device, in list order, after the keyboard card.
+function renderCards(s: Snapshot): void {
+  const grid = el("cards");
+  const kb = el("kb-card");
+  const keyboards = s.devices.filter((d) => d.info.kind === "keyboard" && !d.hidden);
+  const [kd, kt] = keyProgress(s);
+  el("kb-title").textContent = `⌨ ${keyboards.map((d) => d.info.name).join(" · ") || "Keyboard"}`;
+  el("kb-prog").textContent = `${kd} / ${kt} keys`;
+  kb.classList.toggle("done", kt > 0 && kd === kt);
+  kb.classList.toggle("selected", s.selectedKind === "keyboard");
+  const others = s.devices.filter((d) => d.info.kind !== "keyboard" && !d.hidden);
+  const seen = new Set<string>();
+  others.forEach((d, i) => {
+    seen.add(d.info.id);
+    const card = deviceCard(d.info.id);
+    renderDeviceCard(card, d);
+    card.root.classList.toggle("selected", d.info.id === s.selected);
+    // Position i + 1: the keyboard card comes first.
+    if (grid.children[i + 1] !== card.root) grid.insertBefore(card.root, grid.children[i + 1] ?? null);
+  });
+  for (const [id, card] of deviceCards) {
+    if (!seen.has(id)) {
+      card.root.remove();
+      deviceCards.delete(id);
+    }
   }
-  el("combined-grid").replaceChildren(...cards);
+  // During a Full Test only the device under test is shown.
+  const testing = s.phase === "testing";
+  kb.classList.toggle("current", testing && s.selectedKind === "keyboard");
+  for (const [id, card] of deviceCards) card.root.classList.toggle("current", testing && id === s.selected);
+  // Overall progress across everything shown.
+  const done = kd + others.reduce((n, d) => n + d.done, 0);
+  const total = kt + others.reduce((n, d) => n + d.total, 0);
+  el("overall").textContent = `${done}/${total}`;
 }
 
 // ---- minesweeper easter egg ----
@@ -428,12 +424,9 @@ function renderRun(s: Snapshot, selected: DeviceView | undefined): void {
   summary.hidden = !run || !run.finished || run.results.length === 0;
   if (run?.finished) {
     el("run-results").replaceChildren(...run.results.map((r) => {
-      const li = document.createElement("li");
       const ok = !r.skipped && r.total > 0 && r.done === r.total;
-      li.className = ok ? "ok" : r.skipped ? "skipped" : "partial";
       const status = ok ? "✓ all tested" : r.skipped ? `skipped (${r.done}/${r.total})` : `${r.done}/${r.total}`;
-      li.textContent = `${KIND_ICON[r.kind]} ${r.name} — ${status}`;
-      return li;
+      return make("li", ok ? "ok" : r.skipped ? "skipped" : "partial", `${KIND_ICON[r.kind]} ${r.name} — ${status}`);
     }));
   }
 }
@@ -529,27 +522,15 @@ function render(s: Snapshot): void {
   el("status").textContent = statusText(s);
   el("hint").textContent = hintText(s);
   const selected = s.devices.find((d) => d.info.id === s.selected);
-  const isCombined = selected?.info.backend === "combined";
-  const isKeyboard = s.selectedKind === "keyboard" && !isCombined;
-  const icon = isCombined ? "▦" : selected ? KIND_ICON[selected.info.kind] : "";
-  el("device-title").textContent = selected ? `${icon} ${selected.info.name}` : "";
-  el("progress").textContent = `${s.done} / ${s.total} ${isKeyboard ? "keys" : isCombined ? "inputs" : "controls"} tested`;
-  // The minesweeper easter egg takes over the keyboard view, whatever is selected.
-  const game = s.game !== null;
-  el("keyboard-view").hidden = !isKeyboard && !game;
-  el("device-view").hidden = isKeyboard || isCombined || game;
-  el("combined-view").hidden = !isCombined || game;
   renderGame(s.game);
   renderDeviceList(s);
+  renderCards(s);
   renderRun(s, selected);
-  if (isCombined) renderCombined(s);
-  else if (selected && !isKeyboard) renderDevicePanel(selected);
-  el("complete").hidden = !s.complete;
   const unmapped = el("unmapped");
   unmapped.hidden = s.unmapped.length === 0;
   unmapped.textContent = `Device LEDs not on the layout: ${s.unmapped.join(", ")}`;
   if (!formDirty) fillForm(s.settings);
-  renderBoard(s.keys, game);
+  renderBoard(s.keys, s.game !== null);
 }
 
 // ---- key capture fallback (only used when no OS hook is active) ----
@@ -569,6 +550,12 @@ window.addEventListener("contextmenu", (ev) => { if (current?.phase === "testing
 for (const [id, cmd] of [["start", "start_test"], ["stop", "stop_test"], ["reset", "reset_test"], ["reconnect", "reload"], ["reset-all", "reset_all"], ["skip", "skip_device"]] as const) {
   el(id).addEventListener("click", () => { invoke(cmd).catch(console.error); });
 }
+
+// The keyboard card selects the keyboard (first keyboard in the list).
+el("kb-card").addEventListener("click", () => {
+  const kb = current?.devices.find((d) => d.info.kind === "keyboard" && !d.hidden);
+  if (kb) invoke("select_device", { id: kb.info.id }).catch(console.error);
+});
 
 // ---- settings dialog ----
 

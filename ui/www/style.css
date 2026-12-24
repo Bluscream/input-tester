@@ -58,9 +58,6 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 
 main { padding: 16px 20px 32px; max-width: 1500px; margin: 0 auto; }
 
-.board-wrap { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
-.progress { display: flex; justify-content: space-between; font-size: 16px; margin-bottom: 10px; }
-#complete { color: var(--accent); font-weight: 600; }
 
 .board { position: relative; width: 100%; background: #0b0c0e; border-radius: 8px; container-type: inline-size; }
 .key {
@@ -114,7 +111,8 @@ main { padding: 16px 20px 32px; max-width: 1500px; margin: 0 auto; }
 .workspace { display: grid; grid-template-columns: 240px 1fr; gap: 16px; align-items: start; }
 body[data-phase="testing"] .workspace { grid-template-columns: 1fr; }
 @media (max-width: 800px) { .workspace { grid-template-columns: 1fr; } }
-.devices { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+.devices { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow-y: auto; }
+body[data-phase="testing"] .devices { display: none; }
 .devices h2 { font-size: 14px; margin: 2px 4px 8px; }
 .devices ul { list-style: none; margin: 0; padding: 0; }
 .devices li { position: relative; }
@@ -136,9 +134,6 @@ body[data-phase="testing"] .workspace { grid-template-columns: 1fr; }
 .devices .dev-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .devices .dev-sub { grid-column: 2 / 4; color: var(--muted); font-size: 11px; }
 .devices .dev-progress { color: var(--muted); font-size: 12px; }
-#device-title { font-weight: 600; margin-right: auto; padding-right: 12px; }
-.progress { gap: 12px; }
-#device-view h3 { font-size: 13px; color: var(--muted); margin: 14px 0 6px; }
 .buttons { display: flex; flex-wrap: wrap; gap: 6px; }
 .btn-chip {
   min-width: 64px; padding: 8px 10px; border-radius: 6px; text-align: center; font-size: 12px;
@@ -207,18 +202,22 @@ body[data-phase="testing"] .workspace { grid-template-columns: 1fr; }
 .board.game .key span { font-size: clamp(10px, 1.6cqw, 22px); text-shadow: 0 0 4px #000, 0 0 2px #000; }
 .board.game .key::after { transition: opacity 60ms, background-color 60ms; }
 body.playing-game .legend, body.playing-game #unmapped { display: none; }
-/* "All combined" */
-.combined { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; }
-.combined-card { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg); }
-.combined-card:first-child { grid-column: 1 / -1; }
-.combined-card h3 { font-size: 13px; margin: 0 0 6px; color: var(--text); }
-.combined-card h3.done { color: var(--accent); }
-.combined-card h3.done::after { content: " ✓"; }
-.combined-card .buttons { gap: 4px; }
-.combined-card .btn-chip { min-width: 0; padding: 3px 7px; font-size: 11px; }
-.axes.mini { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 6px; margin-top: 6px; }
-.axis.mini { font-size: 11px; }
-.axis.mini .track { height: 9px; }
+/* Device cards: every device's full layout, one grid, at least one column. */
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 520px), 1fr)); gap: 16px; align-items: start; min-width: 0; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; cursor: pointer; scroll-margin: 12px; transition: border-color 150ms, box-shadow 150ms; }
+.card.kb-card { grid-column: 1 / -1; cursor: default; }
+.card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.card h3 { font-size: 13px; color: var(--muted); margin: 14px 0 6px; }
+.card-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 10px; }
+.card-title { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-prog { color: var(--muted); font-variant-numeric: tabular-nums; }
+.card.done .card-prog { color: var(--accent); }
+.card.done .card-prog::after { content: " ✓"; }
+.overall { float: right; color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+/* During a Full Test only the device under test is shown, full width. */
+body[data-phase="testing"] .card:not(.current) { display: none; }
+body[data-phase="testing"] .card { grid-column: 1 / -1; cursor: default; }
+body[data-phase="testing"] .card.selected { box-shadow: none; border-color: var(--line); }
 .run-summary { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 16px; margin-bottom: 16px; }
 .run-summary h2 { font-size: 15px; margin: 0 0 6px; }
 .run-summary ul { margin: 0; padding-left: 0; list-style: none; }
@@ -256,7 +255,6 @@ body[data-phase="testing"] { background: #0d0f12; color: #e5e7eb; cursor: none; 
 body[data-phase="testing"] .board { background: #050607; box-shadow: 0 0 0 1px #1f242b; }
 body[data-phase="testing"] .test-actions button { background: #1a1d22; border-color: #2b3038; color: #e5e7eb; }
 body[data-phase="testing"] .bar { display: none; }
-body[data-phase="testing"] .board-wrap { border: none; background: transparent; }
 .test-head { text-align: center; padding-top: 3vh; }
 .test-head h2 { font-size: 36px; margin: 0 0 4px; }
 .test-head p { color: #9ca3af; margin: 0 0 12px; }
