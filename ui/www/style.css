@@ -125,12 +125,14 @@ input, select { font: inherit; color: var(--text); background: var(--bg); border
 .test-only { display: none; }
 body[data-phase="testing"] .test-only { display: revert; }
 body[data-phase="testing"] .setup-only { display: none; }
-body[data-phase="testing"] { background: #ffffff; color: #1d2026; cursor: none; }
+body[data-phase="testing"] { background: #0d0f12; color: #e5e7eb; cursor: none; }
+body[data-phase="testing"] .board { background: #050607; box-shadow: 0 0 0 1px #1f242b; }
+body[data-phase="testing"] .test-actions button { background: #1a1d22; border-color: #2b3038; color: #e5e7eb; }
 body[data-phase="testing"] .bar { display: none; }
 body[data-phase="testing"] .board-wrap { border: none; background: transparent; }
 .test-head { text-align: center; padding-top: 3vh; }
 .test-head h2 { font-size: 36px; margin: 0 0 4px; }
-.test-head p { color: #6b7280; margin: 0 0 12px; }
+.test-head p { color: #9ca3af; margin: 0 0 12px; }
 .test-actions { text-align: center; margin-top: 16px; }
 .test-actions button { margin: 0 6px; }
 
