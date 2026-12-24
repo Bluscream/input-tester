@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/input-tester-core", "crates/input-tester-capture", "src-tauri"]
+members = ["crates/dep-install", "crates/input-tester-core", "crates/input-tester-capture", "src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
