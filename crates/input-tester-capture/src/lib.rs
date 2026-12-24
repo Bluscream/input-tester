@@ -275,12 +275,6 @@ impl InputHook {
         );
     }
 
-    /// Puts the hook back at the front of the OS hook chain (Windows), e.g. after the app's own
-    /// window gained focus and its web view installed a hook in front of ours.
-    pub fn reinstall(&self) {
-        self.inner.reinstall();
-    }
-
     /// Ends a test: back to observing only.
     pub fn disarm(&self) {
         SHARED.disarm();

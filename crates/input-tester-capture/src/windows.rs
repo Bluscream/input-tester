@@ -22,7 +22,7 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{
         CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION,
         KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_EXTENDED, LLKHF_UP, MSG, PostThreadMessageW,
-        SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_QUIT,
+        SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
     },
 };
 
@@ -67,12 +67,6 @@ impl Hook {
         Box::new(|| {})
     }
 
-    /// Moves the hooks back to the front of the system hook chain.
-    pub(crate) fn reinstall(&self) {
-        // SAFETY: posting a message to a thread id has no memory-safety preconditions.
-        unsafe { PostThreadMessageW(self.thread_id, WM_APP_REINSTALL, 0, 0) };
-    }
-
     pub(crate) fn stop(&mut self) {
         // SAFETY: posting a message to a thread id has no memory-safety preconditions; a stale
         // id merely fails, which is fine during shutdown.
@@ -84,9 +78,6 @@ impl Hook {
         }
     }
 }
-
-/// Thread message asking the hook thread to reinstall both hooks.
-const WM_APP_REINSTALL: u32 = WM_APP + 1;
 
 type Hooks = (*mut core::ffi::c_void, *mut core::ffi::c_void);
 
@@ -112,14 +103,13 @@ fn install() -> Result<Hooks, std::io::Error> {
 
 /// Hook thread body: install both hooks, pump messages until `WM_QUIT`, uninstall.
 ///
-/// Low-level hooks run newest first, and a hook that swallows a key never passes it on. The
-/// hook was observed to stop receiving keys while the app's own `WebView2` window had focus
-/// (most likely a hook the web view installs in front of ours); a reinstall, requested on
-/// focus, puts ours back in front.
+/// Note: the process must not register raw keyboard input (Raw Input usage 6, which tao also
+/// does unless device events are filtered). With it registered, this hook received no keys
+/// while the app's own window was in front.
 fn run(ready: &mpsc::Sender<Result<u32, InputError>>) {
     // SAFETY: no preconditions.
     let thread_id = unsafe { GetCurrentThreadId() };
-    let mut hooks = match install() {
+    let hooks = match install() {
         Ok(h) => h,
         Err(e) => {
             // The starter is waiting on this channel; if it is gone there is nobody to tell.
@@ -132,19 +122,7 @@ fn run(ready: &mpsc::Sender<Result<u32, InputError>>) {
     // SAFETY: `MSG` is plain data, so all-zero is valid; GetMessageW fills it in.
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     // SAFETY: `msg` is a valid, writable MSG for the duration of each call.
-    while unsafe { GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) } > 0 {
-        if msg.message == WM_APP_REINSTALL {
-            // Install the new pair before removing the old one, so no key slips through.
-            match install() {
-                Ok(new) => {
-                    unhook(hooks.0, hooks.1);
-                    hooks = new;
-                    tracing::debug!("input hooks reinstalled");
-                }
-                Err(e) => tracing::warn!("reinstalling input hooks failed: {e}"),
-            }
-        }
-    }
+    while unsafe { GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) } > 0 {}
     unhook(hooks.0, hooks.1);
 }
 

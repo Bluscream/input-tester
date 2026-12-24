@@ -400,7 +400,8 @@ function render(s: Snapshot): void {
 function onKey(ev: KeyboardEvent, down: boolean): void {
   if (!current) return;
   if (current.phase === "testing") ev.preventDefault();
-  if (current.inputBackend !== "webview") return;
+  // With the OS hook active, window events only matter during a test (as a safety net).
+  if (current.inputBackend !== "webview" && current.phase !== "testing") return;
   if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement) return;
   invoke("web_key", { code: ev.code, down }).catch(console.error);
 }

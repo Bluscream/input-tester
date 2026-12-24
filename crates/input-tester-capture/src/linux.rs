@@ -164,10 +164,6 @@ impl Hook {
         })
     }
 
-    /// An evdev grab has no ordering to restore; nothing to do.
-    #[expect(clippy::unused_self, reason = "same signature as the other backends")]
-    pub(crate) fn reinstall(&self) {}
-
     pub(crate) fn blocking_changed(&self) {
         self.changed.send_replace(());
     }

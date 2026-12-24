@@ -35,12 +35,6 @@ const RESTORE_TIMEOUT: Duration = Duration::from_secs(3);
 const FADE_FRAME: Duration = Duration::from_millis(33);
 /// How long device input is batched before the UI is updated (~60 fps).
 const EMIT_BATCH: Duration = Duration::from_millis(16);
-/// When to put the keyboard hook back in front after the window gains focus.
-const REINSTALL_DELAYS: [Duration; 3] = [
-    Duration::ZERO,
-    Duration::from_millis(250),
-    Duration::from_millis(1000),
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -245,22 +239,6 @@ impl App {
         self.emit_soon();
     }
 
-    /// The window gained focus: its web view may now have a keyboard hook in front of ours,
-    /// so reinstall ours on top — now and again shortly after, in case the web view installs
-    /// its hook a little later.
-    pub fn on_focus(&self) {
-        let weak = self.me.clone();
-        tauri::async_runtime::spawn(async move {
-            for delay in REINSTALL_DELAYS {
-                tokio::time::sleep(delay).await;
-                let Some(app) = weak.upgrade() else { return };
-                if let Some(hook) = &app.lock().hook {
-                    hook.reinstall();
-                }
-            }
-        });
-    }
-
     /// Selects the device to show and test (setup screen only).
     pub fn select_device(&self, id: &str) {
         {
@@ -404,8 +382,12 @@ impl App {
         };
         let exit = {
             let mut inner = self.lock();
-            if inner.hook.is_some() {
-                return; // The hook already reports every key; avoid double counting.
+            // Outside a test the hook reports every key. During a test the window's own events
+            // also count, as a safety net: should the hook ever go deaf while the window is in
+            // front, keys still register and the exit combos still work. Duplicates are
+            // harmless (a held or tested key does not count twice; a second Exit is ignored).
+            if inner.hook.is_some() && inner.phase != Phase::Testing {
+                return;
             }
             let combos = ExitCombos::from(&inner.settings.exit);
             inner.phase == Phase::Testing && inner.web_combo.on_key(Some(key.code), down, combos)
@@ -437,7 +419,6 @@ impl App {
         // Window first, without the app lock (these are Win32 calls), and before arming:
         // Windows' focus workaround injects an Alt press that an armed hook would count.
         self.set_window_mode(&s, true);
-        self.on_focus();
         {
             let inner = self.lock();
             let failsafe = Duration::from_secs(u64::from(s.input.failsafe_seconds));

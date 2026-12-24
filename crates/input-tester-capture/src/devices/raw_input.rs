@@ -29,14 +29,17 @@ use windows_sys::{
                 RegisterRawInputDevices,
             },
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-                HWND_MESSAGE, MSG, PostThreadMessageW, RegisterClassExW, WM_INPUT,
-                WM_INPUT_DEVICE_CHANGE, WM_QUIT, WNDCLASSEXW,
+                CreateWindowExW, DEV_BROADCAST_DEVICEINTERFACE_W, DEVICE_NOTIFY_WINDOW_HANDLE,
+                DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
+                PostThreadMessageW, RegisterClassExW, RegisterDeviceNotificationW, WM_DEVICECHANGE,
+                WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_QUIT, WNDCLASSEXW,
             },
         },
     },
     w,
 };
+
+use windows_sys::core::GUID;
 
 use super::DeviceEvent;
 
@@ -110,9 +113,14 @@ fn run(ready: &mpsc::Sender<Result<u32, String>>) {
             return;
         }
     };
-    // Usage page 1 (generic desktop): 2 = mouse, 6 = keyboard. INPUTSINK keeps events coming
-    // while the app is in the background; DEVNOTIFY delivers arrivals and removals.
-    let devices = [2u16, 6].map(|usage| RAWINPUTDEVICE {
+    // Usage page 1 (generic desktop), usage 2 = mouse. INPUTSINK keeps events coming while the
+    // app is in the background; DEVNOTIFY delivers arrivals and removals.
+    //
+    // Keyboards (usage 6) are deliberately NOT registered: with raw keyboard input registered,
+    // the process's low-level keyboard hook received no keys at all while its own window was in
+    // front, which broke blocking and the exit combos. Keyboards are listed from the device
+    // list instead, re-read on keyboard device-interface notifications.
+    let devices = [2u16].map(|usage| RAWINPUTDEVICE {
         usUsagePage: 1,
         usUsage: usage,
         dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
@@ -134,6 +142,7 @@ fn run(ready: &mpsc::Sender<Result<u32, String>>) {
         let _ = ready.send(Err(format!("registering for raw input: {e}")));
         return;
     }
+    register_keyboard_notifications(hwnd);
     // SAFETY: no preconditions.
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
     tracing::info!("raw input monitor started");
@@ -189,9 +198,60 @@ fn create_window() -> Result<HWND, String> {
     }
 }
 
+/// `GUID_DEVINTERFACE_KEYBOARD`: keyboard arrivals and removals arrive as `WM_DEVICECHANGE`.
+const GUID_DEVINTERFACE_KEYBOARD: GUID = GUID::from_u128(0x884b96c3_56ef_11d1_bc8c_00a0c91405dd);
+const DBT_DEVICEARRIVAL: usize = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
+const DBT_DEVTYP_DEVICEINTERFACE: u32 = 5;
+
+fn register_keyboard_notifications(hwnd: HWND) {
+    let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+        #[allow(clippy::cast_possible_truncation)] // small struct
+        dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+        dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE,
+        dbcc_reserved: 0,
+        dbcc_classguid: GUID_DEVINTERFACE_KEYBOARD,
+        dbcc_name: [0],
+    };
+    // SAFETY: `filter` is a valid DEV_BROADCAST_DEVICEINTERFACE_W and `hwnd` is our window;
+    // the registration lives as long as the window (it is released when the window goes).
+    let handle = unsafe {
+        RegisterDeviceNotificationW(
+            hwnd,
+            (&raw const filter).cast(),
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        )
+    };
+    if handle.is_null() {
+        tracing::warn!(
+            "keyboard hotplug notifications unavailable: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// Re-reads the device list: reports devices that appeared and removes ones that went away.
+fn resync() {
+    let present: HashSet<usize> = device_handles().into_iter().map(|h| h as usize).collect();
+    let known: Vec<usize> = with_groups(|g| g.key_of_handle.keys().copied().collect());
+    for gone in known.iter().filter(|h| !present.contains(h)) {
+        if let Some(event) = remove(*gone as HANDLE) {
+            send(event);
+        }
+    }
+    for new in present.iter().filter(|h| !known.contains(h)) {
+        if let Some(event) = describe(*new as HANDLE) {
+            send(event);
+        }
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_INPUT => on_input(lparam as HRAWINPUT),
+        WM_DEVICECHANGE if matches!(wparam, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) => {
+            resync();
+        }
         WM_INPUT_DEVICE_CHANGE => match wparam {
             GIDC_ARRIVAL => {
                 if let Some(event) = describe(lparam as HANDLE) {

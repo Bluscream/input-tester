@@ -11,7 +11,7 @@ mod state;
 use std::{path::Path, sync::Arc};
 
 use input_tester_core::Settings;
-use tauri::{Manager, RunEvent, WindowEvent};
+use tauri::{Manager, RunEvent};
 
 use crate::state::App;
 
@@ -61,6 +61,11 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let app = tauri::Builder::default()
+        // tao registers raw keyboard input for "device events" by default. With raw keyboard
+        // input registered, the process's own low-level keyboard hook received no keys while
+        // its window was in front, breaking blocking and the exit combos. The app does not
+        // use device events, so turn them off.
+        .device_event_filter(tauri::DeviceEventFilter::Always)
         .setup(|app| {
             let dir = app.path().app_config_dir()?;
             let path = dir.join("settings.json");
@@ -69,13 +74,6 @@ fn main() -> anyhow::Result<()> {
             let settings = load_settings(&path);
             app.manage(App::new(app.handle().clone(), path, settings));
             Ok(())
-        })
-        .on_window_event(|window, event| {
-            if let WindowEvent::Focused(true) = event
-                && let Some(app) = window.try_state::<Arc<App>>()
-            {
-                app.on_focus();
-            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::snapshot,
