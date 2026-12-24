@@ -2,24 +2,30 @@
 //! by taking an exclusive grab (`EVIOCGRAB`), which hides the device from the compositor.
 //!
 //! Sitting below the display server, it behaves the same under Wayland and X11. It needs read
-//! access to `/dev/input/event*` (membership in the `input` group, or root).
+//! access to `/dev/input/event*` (membership in the `input` group, or root). Devices plugged in
+//! later are picked up through inotify on `/dev/input`.
 //!
 //! The kernel drops a grab when its file descriptor closes, so a crash or kill always frees the
 //! devices; an exit combo frees them from inside this backend (see [`crate::Shared::on_key`]).
 
 use std::{
+    collections::HashSet,
     io,
-    path::PathBuf,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
     thread::{self, JoinHandle},
 };
 
 use evdev::{Device, EventType, KeyCode, RelativeAxisCode};
+use futures_util::StreamExt;
+use inotify::{Inotify, WatchMask};
 use tokio::sync::watch;
 
 use crate::{Blocking, InputError, SHARED};
 
 pub(crate) const NAME: &str = "linux-evdev";
+
+const INPUT_DIR: &str = "/dev/input";
 
 /// What a device can do; a combined keyboard/mouse receiver is both.
 #[derive(Debug, Clone, Copy)]
@@ -41,8 +47,55 @@ impl Kind {
         }
     }
 
+    fn is_input(self) -> bool {
+        self.keyboard || self.mouse
+    }
+
     fn wants_grab(self, b: Blocking) -> bool {
         (self.keyboard && b.keyboard) || (self.mouse && b.mouse)
+    }
+}
+
+/// Everything a device task needs, shared by all of them.
+#[derive(Clone)]
+struct Ctx {
+    changed: Arc<watch::Sender<()>>,
+    stop: watch::Receiver<bool>,
+    /// Device nodes that currently have a task, so a node is never opened twice.
+    open: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl Ctx {
+    /// Starts a task for `dev` unless one already runs for `path`.
+    fn spawn(&self, path: PathBuf, dev: Device) {
+        let kind = Kind::of(&dev);
+        if !kind.is_input() {
+            return;
+        }
+        if !self
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.clone())
+        {
+            return;
+        }
+        tracing::info!(
+            path = %path.display(),
+            name = dev.name().unwrap_or("?"),
+            keyboard = kind.keyboard,
+            mouse = kind.mouse,
+            "evdev device"
+        );
+        tokio::spawn(
+            DeviceTask {
+                path,
+                dev,
+                kind,
+                ctx: self.clone(),
+            }
+            .run(),
+        );
     }
 }
 
@@ -54,58 +107,46 @@ pub(crate) struct Hook {
 
 impl Hook {
     pub(crate) fn start() -> Result<Self, InputError> {
-        let devices: Vec<(PathBuf, Device, Kind)> = evdev::enumerate()
-            .map(|(path, dev)| {
-                let kind = Kind::of(&dev);
-                (path, dev, kind)
+        // Watch before scanning, so a device plugged in between is not lost (the `open` set
+        // drops the duplicate if it shows up in both).
+        let inotify = Inotify::init()
+            .and_then(|ino| {
+                ino.watches()
+                    .add(INPUT_DIR, WatchMask::CREATE | WatchMask::ATTRIB)?;
+                Ok(ino)
             })
-            .filter(|(_, _, k)| k.keyboard || k.mouse)
-            .collect();
-        if !devices.iter().any(|(_, _, k)| k.keyboard) {
+            .map_err(|e| InputError::Install(format!("watching {INPUT_DIR}: {e}")))?;
+        // `enumerate` only yields nodes we could open; none at all means no permission.
+        let devices: Vec<(PathBuf, Device)> = evdev::enumerate().collect();
+        if devices.is_empty() {
             return Err(InputError::Install(
-                "no readable keyboard under /dev/input. Add your user to the 'input' group \
+                "cannot read any device under /dev/input. Add your user to the 'input' group \
                  (then log out and back in), or run as root."
                     .into(),
             ));
         }
-        for (path, dev, kind) in &devices {
-            tracing::info!(
-                path = %path.display(),
-                name = dev.name().unwrap_or("?"),
-                keyboard = kind.keyboard,
-                mouse = kind.mouse,
-                "evdev device"
-            );
-        }
 
         let changed = Arc::new(watch::channel(()).0);
-        let (stop, _) = watch::channel(false);
+        let (stop, stop_rx) = watch::channel(false);
+        let ctx = Ctx {
+            changed: Arc::clone(&changed),
+            stop: stop_rx,
+            open: Arc::default(),
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .build()
             .map_err(|e| InputError::Install(format!("starting the input runtime: {e}")))?;
-        let tasks: Vec<_> = devices
-            .into_iter()
-            .map(|(path, dev, kind)| DeviceTask {
-                path,
-                dev,
-                kind,
-                changed: Arc::clone(&changed),
-                stop: stop.subscribe(),
-            })
-            .collect();
         let thread = thread::Builder::new()
             .name("input-evdev".into())
             .spawn(move || {
                 runtime.block_on(async move {
-                    let handles: Vec<_> =
-                        tasks.into_iter().map(|t| tokio::spawn(t.run())).collect();
-                    for h in handles {
-                        if let Err(e) = h.await {
-                            tracing::error!("evdev task failed: {e}");
-                        }
+                    for (path, dev) in devices {
+                        ctx.spawn(path, dev);
                     }
+                    watch_hotplug(inotify, ctx).await;
                 });
+                // Dropping the runtime cancels the device tasks, closing (and ungrabbing) them.
             })
             .map_err(|e| InputError::Install(e.to_string()))?;
         Ok(Self {
@@ -129,12 +170,51 @@ impl Hook {
     }
 }
 
+/// Opens `event*` nodes as they appear, until the hook stops.
+///
+/// udev creates the node first and fixes its permissions a moment later, so a node that cannot
+/// be opened on `CREATE` is retried on the `ATTRIB` change that follows.
+async fn watch_hotplug(inotify: Inotify, ctx: Ctx) {
+    let mut stop = ctx.stop.clone();
+    let mut events = match inotify.into_event_stream([0u8; 4096]) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("hotplug watch unavailable: {e}");
+            // Keep the existing devices running until stop.
+            let _ = stop.changed().await;
+            return;
+        }
+    };
+    loop {
+        tokio::select! {
+            event = events.next() => {
+                let Some(event) = event else { return };
+                let name = match event {
+                    Ok(ev) => ev.name,
+                    Err(e) => {
+                        tracing::warn!("hotplug watch failed: {e}");
+                        continue;
+                    }
+                };
+                let Some(name) = name.filter(|n| n.to_string_lossy().starts_with("event")) else {
+                    continue;
+                };
+                let path = Path::new(INPUT_DIR).join(name);
+                match Device::open(&path) {
+                    Ok(dev) => ctx.spawn(path, dev),
+                    Err(e) => tracing::debug!(path = %path.display(), "not openable yet: {e}"),
+                }
+            }
+            _ = stop.changed() => return,
+        }
+    }
+}
+
 struct DeviceTask {
     path: PathBuf,
     dev: Device,
     kind: Kind,
-    changed: Arc<watch::Sender<()>>,
-    stop: watch::Receiver<bool>,
+    ctx: Ctx,
 }
 
 impl DeviceTask {
@@ -143,18 +223,23 @@ impl DeviceTask {
             path,
             dev,
             kind,
-            changed,
-            mut stop,
+            ctx,
         } = self;
-        let mut on_change = changed.subscribe();
         let mut stream = match dev.into_event_stream() {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(path = %path.display(), "cannot stream device: {e}");
+                ctx.open
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&path);
                 return;
             }
         };
-        let mut grabbed = false;
+        let mut on_change = ctx.changed.subscribe();
+        let mut stop = ctx.stop.clone();
+        // A device plugged in mid-test is blocked straight away.
+        let mut grabbed = apply_grab(stream.device_mut(), kind, false, &path);
         loop {
             tokio::select! {
                 event = stream.next_event() => {
@@ -162,7 +247,7 @@ impl DeviceTask {
                         Ok(ev) => ev,
                         Err(e) => {
                             tracing::info!(path = %path.display(), "device gone: {e}");
-                            return;
+                            break;
                         }
                     };
                     if kind.keyboard && event.event_type() == EventType::KEY {
@@ -171,15 +256,20 @@ impl DeviceTask {
                         // value: 0 = release, 1 = press, 2 = auto-repeat.
                         SHARED.on_key(key.map(|k| k.code), event.value() != 0);
                         if SHARED.blocking() != before {
-                            changed.send_replace(()); // exit combo: tell the other devices
+                            ctx.changed.send_replace(()); // exit combo: tell the other devices
                         }
                     }
                 }
                 Ok(()) = on_change.changed() => {}
-                _ = stop.changed() => return,
+                _ = stop.changed() => break,
             }
             grabbed = apply_grab(stream.device_mut(), kind, grabbed, &path);
         }
+        // Free the slot so the node can be picked up again if it reappears.
+        ctx.open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&path);
     }
 }
 
@@ -187,7 +277,7 @@ impl DeviceTask {
 ///
 /// A keyboard is not grabbed while any of its keys is down: the compositor would never see
 /// that key's release and keep repeating it (e.g. the Enter that started the test).
-fn apply_grab(dev: &mut Device, kind: Kind, grabbed: bool, path: &std::path::Path) -> bool {
+fn apply_grab(dev: &mut Device, kind: Kind, grabbed: bool, path: &Path) -> bool {
     let want = kind.wants_grab(SHARED.blocking());
     if want == grabbed {
         return grabbed;
