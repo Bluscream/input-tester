@@ -86,6 +86,8 @@ function legend(name: string): string {
     "Pause/Break": "Pause", "Num Lock": "Num", "Page Up": "PgUp", "Page Down": "PgDn",
     "Backspace": "⌫", "Enter (ISO)": "Enter", "Dead Acute": "´", "Escape": "Esc",
     "Insert": "Ins", "Delete": "Del", "\\ (ISO)": "<", "\\ (ANSI)": "\\",
+    "Media Previous": "⏮", "Media Stop": "⏹", "Media Next": "⏭",
+    "Media Volume -": "−", "Media Play/Pause": "⏯", "Media Volume +": "+",
   };
   return map[n] ?? n.replace(/^Number Pad /, "");
 }
@@ -112,6 +114,8 @@ function buildBoard(keys: KeyView[]): void {
   for (const k of keys) {
     const node = document.createElement("div");
     node.className = "key";
+    // The volume knob: its click is play/pause, flanked by volume down/up.
+    if (k.code === "MediaPlayPause") node.classList.add("knob");
     const [x, y, w, h] = k.rect;
     node.style.left = `${(x / width) * 100}%`;
     node.style.top = `${(y / height) * 100}%`;

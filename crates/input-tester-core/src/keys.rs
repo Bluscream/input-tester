@@ -21,6 +21,8 @@ pub struct KeyDef {
     pub de_name: Option<&'static str>,
     /// Position and size in key units (1u = one alphanumeric key), ISO geometry.
     pub rect: [f32; 4],
+    /// A media key: drawn even when the device has no LED for it, if media keys are enabled.
+    pub media: bool,
 }
 
 impl KeyDef {
@@ -28,6 +30,20 @@ impl KeyDef {
     #[must_use]
     pub fn is_testable(&self) -> bool {
         self.win.is_some() || self.evdev.is_some()
+    }
+}
+
+/// A media key (extended scan code; identified by virtual key on Windows, see `from_windows`).
+const fn media(
+    code: &'static str,
+    scan: u16,
+    ev: u16,
+    name: &'static str,
+    rect: [f32; 4],
+) -> KeyDef {
+    KeyDef {
+        media: true,
+        ..k(code, Some((scan, true)), Some(ev), (name, None), rect)
     }
 }
 
@@ -45,6 +61,7 @@ const fn k(
         us_name: names.0,
         de_name: names.1,
         rect,
+        media: false,
     }
 }
 
@@ -120,6 +137,49 @@ pub static KEYS: &[KeyDef] = &[
         Some(119),
         ("Key: Pause/Break", None),
         [NAV + 2.0, R0, 1.0, 1.0],
+    ),
+    // Media keys and volume knob, above the number pad (knob click = play/pause)
+    media(
+        "MediaTrackPrevious",
+        0x10,
+        165,
+        "Key: Media Previous",
+        [PAD, R0, 0.7, 1.0],
+    ),
+    media(
+        "MediaStop",
+        0x24,
+        166,
+        "Key: Media Stop",
+        [PAD + 0.75, R0, 0.7, 1.0],
+    ),
+    media(
+        "MediaTrackNext",
+        0x19,
+        163,
+        "Key: Media Next",
+        [PAD + 1.5, R0, 0.7, 1.0],
+    ),
+    media(
+        "AudioVolumeDown",
+        0x2E,
+        114,
+        "Key: Media Volume -",
+        [PAD + 2.35, R0, 0.45, 1.0],
+    ),
+    media(
+        "MediaPlayPause",
+        0x22,
+        164,
+        "Key: Media Play/Pause",
+        [PAD + 2.85, R0, 0.8, 1.0],
+    ),
+    media(
+        "AudioVolumeUp",
+        0x30,
+        115,
+        "Key: Media Volume +",
+        [PAD + 3.7, R0, 0.45, 1.0],
     ),
     // Number row
     d("Backquote", 0x29, "Key: `", "Key: ^", [0.0, R1]),
@@ -356,6 +416,13 @@ pub fn from_windows(vk: u32, scan: u32, extended: bool) -> Option<&'static KeyDe
         // Low-level hooks have been seen to flag Right Shift as extended; the VK is unambiguous.
         VK_RSHIFT => return by_code("ShiftRight"),
         VK_LSHIFT => return by_code("ShiftLeft"),
+        // Media keys often arrive with scan code 0 (consumer-control reports); the VK is reliable.
+        0xB1 => return by_code("MediaTrackPrevious"),
+        0xB2 => return by_code("MediaStop"),
+        0xB0 => return by_code("MediaTrackNext"),
+        0xB3 => return by_code("MediaPlayPause"),
+        0xAE => return by_code("AudioVolumeDown"),
+        0xAF => return by_code("AudioVolumeUp"),
         _ => {}
     }
     if scan == ALTGR_PHANTOM_CTRL_SCAN {
@@ -457,6 +524,19 @@ mod tests {
         assert_eq!(from_evdev(16).map(|k| k.code.0), Some("KeyQ"));
         assert_eq!(from_evdev(100).map(|k| k.code.0), Some("AltRight"));
         assert_eq!(from_evdev(86).map(|k| k.code.0), Some("IntlBackslash"));
+    }
+
+    #[test]
+    fn media_keys_resolve_by_virtual_key_even_without_scan_code() {
+        assert_eq!(
+            from_windows(0xB3, 0, false).map(|k| k.code.0),
+            Some("MediaPlayPause")
+        );
+        assert_eq!(
+            from_windows(0xAF, 0, true).map(|k| k.code.0),
+            Some("AudioVolumeUp")
+        );
+        assert_eq!(from_evdev(163).map(|k| k.code.0), Some("MediaTrackNext"));
     }
 
     #[test]

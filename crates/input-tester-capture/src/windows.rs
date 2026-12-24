@@ -205,14 +205,17 @@ const VK_SNAPSHOT: u32 = 0x2C;
 const VK_CONTROL: i32 = 0x11;
 
 /// Keys the shell acts on even when another window has focus: Win, anything with Alt held
-/// (Alt+Tab, Alt+Esc, Alt+F4, Alt+Space), Ctrl+Esc, Print Screen, the menu key.
+/// (Alt+Tab, Alt+Esc, Alt+F4, Alt+Space), Ctrl+Esc, Print Screen, the menu key, media keys.
 fn is_system_shortcut(info: &KBDLLHOOKSTRUCT) -> bool {
     let alt_held = info.flags & LLKHF_ALTDOWN != 0;
     // Ctrl is never swallowed while our window is in front, so its OS key state is accurate.
     // SAFETY: no preconditions.
     let ctrl_held = unsafe { GetAsyncKeyState(VK_CONTROL) } < 0;
-    matches!(info.vkCode, VK_LWIN | VK_RWIN | VK_APPS | VK_SNAPSHOT)
-        || alt_held
+    // 0xA6..=0xB7: browser, volume and media keys — the shell acts on them from any window.
+    matches!(
+        info.vkCode,
+        VK_LWIN | VK_RWIN | VK_APPS | VK_SNAPSHOT | 0xA6..=0xB7
+    ) || alt_held
         || (ctrl_held && matches!(info.vkCode, VK_ESCAPE | VK_TAB))
 }
 

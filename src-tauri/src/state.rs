@@ -122,7 +122,8 @@ impl App {
                     app.on_report(report);
                 }
             });
-            let session = Session::new(LedMapping::resolve(&[], settings.layout), Vec::new());
+            let mapping = LedMapping::resolve_with(&[], settings.layout, settings.media_keys);
+            let session = Session::new(mapping, Vec::new());
             Self {
                 inner: Mutex::new(Inner {
                     settings,
@@ -282,7 +283,8 @@ impl App {
     }
 
     fn rebuild_session(inner: &mut Inner) {
-        let mapping = LedMapping::resolve(&inner.led_names, inner.settings.layout);
+        let s = &inner.settings;
+        let mapping = LedMapping::resolve_with(&inner.led_names, s.layout, s.media_keys);
         inner.session = Session::new(mapping, inner.led_names.clone());
     }
 
@@ -534,7 +536,7 @@ impl App {
         {
             let mut inner = self.lock();
             let old = std::mem::replace(&mut inner.settings, settings.clone());
-            if old.layout != settings.layout {
+            if (old.layout, old.media_keys) != (settings.layout, settings.media_keys) {
                 Self::rebuild_session(&mut inner);
             }
             if old.input.capture != settings.input.capture {

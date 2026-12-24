@@ -95,6 +95,8 @@ main { padding: 16px 20px 32px; max-width: 1500px; margin: 0 auto; }
   white-space: nowrap;
   overflow: hidden;
 }
+.key.knob::before, .key.knob::after { border-radius: 50%; }
+.key.knob span { font-size: clamp(10px, 1.4cqw, 20px); }
 .key.held::before { outline: 0.3cqw solid var(--held); outline-offset: 0.1cqw; }
 .key.held { transform: translateY(0.15cqw); }
 .key.tested span::after { content: " ✓"; color: #bbf7d0; }

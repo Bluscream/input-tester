@@ -85,6 +85,13 @@ impl LedMapping {
     /// tester still works on screen.
     #[must_use]
     pub fn resolve(led_names: &[String], layout: Layout) -> Self {
+        Self::resolve_with(led_names, layout, false)
+    }
+
+    /// Like [`Self::resolve`]; with `media`, the media keys and volume knob are drawn (and
+    /// counted) even when the device has no LEDs for them.
+    #[must_use]
+    pub fn resolve_with(led_names: &[String], layout: Layout, media: bool) -> Self {
         let layout = layout.resolve(led_names);
         let has_device = !led_names.is_empty();
         let mut claimed = vec![false; led_names.len()];
@@ -99,7 +106,9 @@ impl LedMapping {
                 claimed[i] = true;
             }
             // Without a device, only draw keys the OS can report (Fn would overlap Right Win).
-            let draw = if has_device {
+            let draw = if def.media {
+                media || led.is_some()
+            } else if has_device {
                 led.is_some()
             } else {
                 def.is_testable()
@@ -309,5 +318,22 @@ pub(crate) mod tests {
         assert!(map.keys.iter().all(|k| k.led.is_none() && k.testable));
         assert!(map.keys.iter().all(|k| k.code.0 != "IntlBackslash"));
         assert_eq!(map.keys.len(), 104);
+    }
+
+    #[test]
+    fn media_keys_are_drawn_without_leds_when_enabled() {
+        let names = koorui_mk104();
+        let map = LedMapping::resolve_with(&names, Layout::Auto, true);
+        assert_eq!(
+            map.testable().count(),
+            110,
+            "104 keys + 3 media + volume down/click/up"
+        );
+        let knob = map.keys.iter().find(|k| k.code.0 == "MediaPlayPause");
+        assert!(knob.is_some_and(|k| k.led.is_none() && k.testable));
+        assert_eq!(
+            LedMapping::resolve(&names, Layout::Auto).testable().count(),
+            104
+        );
     }
 }

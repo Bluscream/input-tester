@@ -4,14 +4,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::{color::Rgb, layout::Layout};
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub layout: Layout,
+    /// Show and test media keys and the volume knob (prev/stop/next, volume down/up, knob
+    /// click) even when the keyboard has no LEDs for them.
+    pub media_keys: bool,
     pub input: InputSettings,
     pub window: WindowSettings,
     pub exit: ExitSettings,
     pub lighting: LightingSettings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            layout: Layout::default(),
+            media_keys: true,
+            input: InputSettings::default(),
+            window: WindowSettings::default(),
+            exit: ExitSettings::default(),
+            lighting: LightingSettings::default(),
+        }
+    }
 }
 
 /// Where key presses are read from.
