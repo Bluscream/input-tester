@@ -435,7 +435,7 @@ window.addEventListener("keydown", (ev) => onKey(ev, true));
 window.addEventListener("keyup", (ev) => onKey(ev, false));
 window.addEventListener("contextmenu", (ev) => { if (current?.phase === "testing") ev.preventDefault(); });
 
-for (const [id, cmd] of [["start", "start_test"], ["stop", "stop_test"], ["reset", "reset_test"], ["reconnect", "reconnect"], ["skip", "skip_device"]] as const) {
+for (const [id, cmd] of [["start", "start_test"], ["stop", "stop_test"], ["reset", "reset_test"], ["reconnect", "reload"], ["reset-all", "reset_all"], ["skip", "skip_device"]] as const) {
   el(id).addEventListener("click", () => { invoke(cmd).catch(console.error); });
 }
 

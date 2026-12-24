@@ -19,9 +19,8 @@ pub enum Command {
         port: u16,
         device: Option<String>,
     },
+    /// Restore the device's own lighting and drop the connection.
     Disconnect,
-    /// Remember the current mode and colours, then switch to direct control.
-    Begin,
     Apply(Vec<Rgb>),
     /// Put the remembered mode and colours back (if `restore`), then reply.
     End {
@@ -49,10 +48,9 @@ pub enum DeviceStatus {
 /// Reports from the worker back to the app.
 pub enum Report {
     Status(DeviceStatus),
-    /// LED names and current colours of the selected device.
+    /// LED names of the selected device, in device order.
     Device {
         led_names: Vec<String>,
-        colors: Vec<Rgb>,
     },
     /// Every `OpenRGB` device's USB vendor/product id and name, for naming input devices.
     Names(Vec<(u16, u16, String)>),
@@ -101,41 +99,24 @@ async fn handle(
 ) -> Result<()> {
     match cmd {
         Command::Connect { host, port, device } => {
+            // Give the previous device its own lighting back before letting go of it.
+            if let Err(e) = end(conn.as_mut(), true, report).await {
+                tracing::warn!("restoring lighting before reconnect failed: {e:#}");
+            }
             *conn = None;
             report(Report::Status(DeviceStatus::Connecting));
-            let (c, names) = connect(&host, port, device.as_deref()).await?;
+            let (mut c, names) = connect(&host, port, device.as_deref()).await?;
             report(Report::Names(names));
-            report_connected(&c, report);
             report_device(&c, report);
+            take_over(&mut c).await?;
+            report_connected(&c, report);
             *conn = Some(c);
         }
         Command::Disconnect => {
+            let result = end(conn.as_mut(), true, report).await;
             *conn = None;
             report(Report::Status(DeviceStatus::Disabled));
-        }
-        Command::Begin => {
-            let c = conn
-                .as_mut()
-                .ok_or_else(|| anyhow!("Not connected to OpenRGB."))?;
-            c.saved = None;
-            c.controller
-                .sync_controller_data()
-                .await
-                .context("reading device state")?;
-            // `active_mode()` panics (inside openrgb2) for a device without modes.
-            if c.controller.modes().is_empty() {
-                bail!("{} reports no lighting modes.", c.controller.name());
-            }
-            let mode = c.controller.active_mode().name().to_owned();
-            let colors = c.controller.colors().to_vec();
-            c.controller
-                .set_controllable_mode()
-                .await
-                .context("switching to direct mode")?;
-            // Only now may Apply write colours: everything it changes can be put back.
-            tracing::info!(%mode, "saved lighting state");
-            c.saved = Some(Saved { colors, mode });
-            report_connected(c, report); // clears an error left by an earlier test
+            result?;
         }
         Command::Apply(colors) => {
             if let Some(c) = conn.as_ref().filter(|c| c.saved.is_some()) {
@@ -155,6 +136,30 @@ async fn handle(
             result?;
         }
     }
+    Ok(())
+}
+
+/// Remembers the device's mode and colours, then switches it to direct control. The app drives
+/// the lighting from then on, until `End` or `Disconnect` puts the remembered state back.
+async fn take_over(c: &mut Connection) -> Result<()> {
+    c.saved = None;
+    c.controller
+        .sync_controller_data()
+        .await
+        .context("reading device state")?;
+    // `active_mode()` panics (inside openrgb2) for a device without modes.
+    if c.controller.modes().is_empty() {
+        bail!("{} reports no lighting modes.", c.controller.name());
+    }
+    let mode = c.controller.active_mode().name().to_owned();
+    let colors = c.controller.colors().to_vec();
+    c.controller
+        .set_controllable_mode()
+        .await
+        .context("switching to direct mode")?;
+    // Only now may Apply write colours: everything it changes can be put back.
+    tracing::info!(%mode, "saved lighting state; app drives the lighting now");
+    c.saved = Some(Saved { colors, mode });
     Ok(())
 }
 
@@ -254,11 +259,5 @@ fn report_device(c: &Connection, report: &impl Fn(Report)) {
         .led_iter()
         .map(|l| l.name().to_owned())
         .collect();
-    let colors = c
-        .controller
-        .colors()
-        .iter()
-        .map(|c| Rgb::new(c.r, c.g, c.b))
-        .collect();
-    report(Report::Device { led_names, colors });
+    report(Report::Device { led_names });
 }

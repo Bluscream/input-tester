@@ -11,8 +11,9 @@
       <h1>Input Tester</h1>
       <div class="status" id="status"></div>
       <div class="actions setup-only">
-        <button id="reconnect" type="button">Reconnect OpenRGB</button>
-        <button id="start" type="button" class="primary">Start test</button>
+        <button id="reconnect" type="button" title="Reload settings, devices and the OpenRGB connection">Reload</button>
+        <button id="reset-all" type="button" title="Clear all progress and the last run's results">Reset</button>
+        <button id="start" type="button" class="primary" title="Test every device in turn">Full Test</button>
       </div>
     </header>
 
@@ -105,7 +106,7 @@
             <label>Host <input type="text" name="lighting.host" /></label>
             <label>Port <input type="number" name="lighting.port" min="1" max="65535" /></label>
             <label>Device <input type="text" name="lighting.device" placeholder="First keyboard" /></label>
-            <label><input type="checkbox" name="lighting.restoreOnExit" /> Restore lighting after test</label>
+            <label><input type="checkbox" name="lighting.restoreOnExit" /> Restore keyboard lighting when closing</label>
           </fieldset>
           <fieldset class="lights">
             <legend>Colours</legend>

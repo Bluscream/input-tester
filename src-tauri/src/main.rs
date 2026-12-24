@@ -88,6 +88,8 @@ fn main() -> anyhow::Result<()> {
             commands::set_device_hidden,
             commands::show_hidden,
             commands::skip_device,
+            commands::reset_all,
+            commands::reload,
             commands::quit
         ])
         .build(tauri::generate_context!())?;

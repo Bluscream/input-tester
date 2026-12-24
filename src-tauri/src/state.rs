@@ -17,7 +17,7 @@ use input_tester_core::{
     KeyCode, LedMapping, Rgb, Session, Settings,
     combo::{ComboDetector, ExitCombos},
     keys,
-    settings::{Capture, ExitAction},
+    settings::{Capture, ExitAction, LightingSettings, ReleaseMode},
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -51,8 +51,6 @@ struct Inner {
     phase: Phase,
     device: DeviceStatus,
     led_names: Vec<String>,
-    /// Device colours as last read from `OpenRGB` (shown while not testing).
-    live_colors: Vec<Rgb>,
     session: Session,
     hook: Option<InputHook>,
     input_error: Option<String>,
@@ -133,7 +131,6 @@ impl App {
                     phase: Phase::Setup,
                     device: DeviceStatus::Disabled,
                     led_names: Vec::new(),
-                    live_colors: Vec::new(),
                     session,
                     hook: None,
                     input_error: None,
@@ -264,17 +261,31 @@ impl App {
         }
     }
 
+    /// The colours in effect: during a Full Test the configured ones; otherwise pressed keys
+    /// light up in the held colour and fade back to the background (a live preview).
+    fn lighting(inner: &Inner) -> LightingSettings {
+        let mut l = inner.settings.lighting.clone();
+        if inner.phase == Phase::Setup {
+            l.release = ReleaseMode::Fade;
+            l.idle = l.background;
+        }
+        l
+    }
+
+    /// Sends the current colours to the keyboard (the app drives it while open).
+    fn push_lighting(&self, inner: &Inner, now: Instant) {
+        if inner.device_connected() {
+            let colors = inner.session.led_colors(&Self::lighting(inner), now);
+            self.send(Command::Apply(colors));
+        }
+    }
+
     /// Makes `id` the device under test with fresh progress.
     fn begin_device(&self, inner: &mut Inner, id: &DeviceId) {
         inner.devices.select(&id.0);
         inner.session.reset();
         inner.devices.reset_selected();
-        if inner.device_connected() {
-            let colors = inner
-                .session
-                .led_colors(&inner.settings.lighting, Instant::now());
-            self.send(Command::Apply(colors));
-        }
+        self.push_lighting(inner, Instant::now());
         if let Some(hook) = &inner.hook {
             hook.update_blocking(Self::blocking_for(inner));
         }
@@ -322,7 +333,7 @@ impl App {
         };
         if finished {
             tracing::info!("run finished");
-            self.end_test(None);
+            self.end_test();
         }
         self.emit();
     }
@@ -370,7 +381,7 @@ impl App {
             match report {
                 Report::Status(status) => inner.device = status,
                 Report::Names(names) => inner.devices.set_names(names),
-                Report::Device { led_names, colors } => {
+                Report::Device { led_names } => {
                     if led_names != inner.led_names && inner.phase == Phase::Testing {
                         // Rebuilding would wipe the progress of the running test.
                         tracing::warn!("device layout changed mid-test; keeping the current map");
@@ -378,7 +389,7 @@ impl App {
                         inner.led_names = led_names;
                         Self::rebuild_session(&mut inner);
                     }
-                    inner.live_colors = colors;
+                    self.push_lighting(&inner, Instant::now());
                 }
             }
         }
@@ -415,12 +426,8 @@ impl App {
             if !inner.session.on_key(code, down, now) {
                 return;
             }
-            if inner.phase == Phase::Testing && inner.device_connected() {
-                self.send(Command::Apply(
-                    inner.session.led_colors(&inner.settings.lighting, now),
-                ));
-            }
-            if !down && inner.session.is_fading(&inner.settings.lighting, now) {
+            self.push_lighting(&inner, now);
+            if !down && inner.session.is_fading(&Self::lighting(&inner), now) {
                 self.animate();
             }
             let keyboard = inner.devices.selected().info.kind == DeviceKind::Keyboard;
@@ -458,11 +465,8 @@ impl App {
     fn fade_frame(&self) -> bool {
         let inner = self.lock();
         let now = Instant::now();
-        let lighting = &inner.settings.lighting;
-        if inner.phase == Phase::Testing && inner.device_connected() {
-            self.send(Command::Apply(inner.session.led_colors(lighting, now)));
-        }
-        inner.session.is_fading(lighting, now)
+        self.push_lighting(&inner, now);
+        inner.session.is_fading(&Self::lighting(&inner), now)
     }
 
     /// Key event from the window itself (used when no OS hook is active).
@@ -521,12 +525,7 @@ impl App {
             if let Some(hook) = &inner.hook {
                 hook.arm(Self::blocking_for(&inner), failsafe);
             }
-            if inner.device_connected() {
-                self.send(Command::Begin);
-                self.send(Command::Apply(
-                    inner.session.led_colors(&s.lighting, Instant::now()),
-                ));
-            }
+            self.push_lighting(&inner, Instant::now());
             // The backend enforces the failsafe on input events; this timer also ends the test
             // (window, lighting) when no input arrives at all.
             let (weak, id) = (Arc::downgrade(self), inner.test_id);
@@ -544,11 +543,13 @@ impl App {
     }
 
     pub fn stop_test(&self) {
-        self.end_test(None);
+        self.end_test();
         self.emit();
     }
 
-    fn end_test(&self, done: Option<mpsc::Sender<()>>) {
+    /// Back to the setup screen; the keyboard returns to the live preview (the app keeps
+    /// driving the lighting until it closes).
+    fn end_test(&self) {
         let s = {
             let mut inner = self.lock();
             if inner.phase != Phase::Testing {
@@ -564,12 +565,10 @@ impl App {
             if let Some(hook) = &inner.hook {
                 hook.disarm();
             }
+            inner.session.reset();
+            self.push_lighting(&inner, Instant::now());
             inner.settings.clone()
         };
-        self.send(Command::End {
-            restore: s.lighting.restore_on_exit,
-            done,
-        });
         self.set_window_mode(&s, false);
     }
 
@@ -577,21 +576,61 @@ impl App {
         let mut inner = self.lock();
         inner.session.reset();
         inner.devices.reset_selected();
-        if inner.phase == Phase::Testing && inner.device_connected() {
-            self.send(Command::Apply(
-                inner
-                    .session
-                    .led_colors(&inner.settings.lighting, Instant::now()),
-            ));
-        }
+        self.push_lighting(&inner, Instant::now());
         drop(inner);
         self.emit();
     }
 
-    /// Ends any test (waiting briefly for the lighting restore), then exits.
+    /// Clears all progress: keys, every device, and the last run's results.
+    pub fn reset_all(&self) {
+        {
+            let mut inner = self.lock();
+            if inner.phase == Phase::Testing {
+                return;
+            }
+            inner.session.reset();
+            inner.devices.reset_all();
+            inner.run = None;
+            self.push_lighting(&inner, Instant::now());
+        }
+        self.emit();
+    }
+
+    /// Reloads everything: settings from disk, the device list, and the `OpenRGB` connection
+    /// (which first gives the keyboard its own lighting back, then takes it over again).
+    pub fn reload(self: &Arc<Self>) {
+        let settings = {
+            let mut inner = self.lock();
+            if inner.phase == Phase::Testing {
+                return;
+            }
+            inner.settings = crate::load_settings(&self.settings_path);
+            inner.run = None;
+            Self::rebuild_session(&mut inner);
+            inner.devices = Devices::new(&inner.settings.hidden_devices);
+            // Dropping the old monitor stops it; the new one lists every device afresh.
+            inner.monitor = None;
+            inner.monitor = Some(self.start_monitor());
+            if let Some(hook) = &inner.hook {
+                hook.set_combos(ExitCombos::from(&inner.settings.exit));
+            }
+            self.apply_capture(&mut inner);
+            inner.settings.clone()
+        };
+        tracing::info!("reloaded");
+        self.connect_lighting(&settings);
+        self.emit();
+    }
+
+    /// Ends any test, gives the keyboard its own lighting back (waiting briefly), then exits.
     pub fn quit(&self) {
         let (tx, rx) = mpsc::channel();
-        self.end_test(Some(tx));
+        self.end_test();
+        let restore = self.lock().settings.lighting.restore_on_exit;
+        self.send(Command::End {
+            restore,
+            done: Some(tx),
+        });
         // No reply within the timeout (or no test running) still exits.
         let _ = rx.recv_timeout(RESTORE_TIMEOUT);
         self.handle.exit(0);
@@ -687,8 +726,8 @@ impl App {
         let inner = self.lock();
         let now = Instant::now();
         let s = &inner.session;
-        let lighting = &inner.settings.lighting;
-        let live = inner.phase == Phase::Setup && !inner.live_colors.is_empty();
+        // The screen shows exactly what is sent to the keyboard.
+        let lighting = Self::lighting(&inner);
         let keys = s
             .mapping()
             .keys
@@ -699,10 +738,7 @@ impl App {
                 rect: k.rect,
                 led: k.led,
                 testable: k.testable,
-                color: match k.led.and_then(|i| inner.live_colors.get(i)) {
-                    Some(c) if live => *c,
-                    _ => s.key_color(k.code, lighting, now),
-                },
+                color: s.key_color(k.code, &lighting, now),
                 held: s.held().contains(&k.code),
                 tested: s.tested().contains(&k.code),
             })

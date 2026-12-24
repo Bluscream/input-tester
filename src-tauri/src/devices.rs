@@ -177,6 +177,13 @@ impl Devices {
         }
     }
 
+    /// Clears the progress of every device.
+    pub fn reset_all(&mut self) {
+        for dev in self.map.values_mut() {
+            dev.reset();
+        }
+    }
+
     /// The selected device's progress, if it is not a keyboard.
     pub fn selected_progress(&self) -> Option<(usize, usize)> {
         let dev = self.selected();

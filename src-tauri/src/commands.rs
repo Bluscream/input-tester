@@ -68,6 +68,16 @@ pub fn skip_device(app: AppState<'_>) {
 }
 
 #[tauri::command]
+pub fn reset_all(app: AppState<'_>) {
+    app.reset_all();
+}
+
+#[tauri::command]
+pub fn reload(app: AppState<'_>) {
+    app.reload();
+}
+
+#[tauri::command]
 pub fn quit(app: AppState<'_>) {
     app.quit();
 }
