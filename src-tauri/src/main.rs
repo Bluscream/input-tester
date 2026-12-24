@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod devices;
 mod lighting;
 mod state;
 
@@ -54,6 +55,7 @@ fn main() -> anyhow::Result<()> {
             commands::reset_test,
             commands::reconnect,
             commands::web_key,
+            commands::select_device,
             commands::quit
         ])
         .build(tauri::generate_context!())?;

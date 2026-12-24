@@ -20,7 +20,25 @@ type DeviceStatus =
   | { state: "connected"; name: string; leds: number }
   | { state: "error"; message: string };
 
+type DeviceKind = "keyboard" | "mouse" | "gamepad" | "wheel" | "joystick" | "other";
+
+interface ButtonState { pressed: boolean; value: number; tested: boolean }
+interface AxisState { value: number; minSeen: number; maxSeen: number; bipolar: boolean }
+
+interface DeviceView {
+  info: { id: string; kind: DeviceKind; name: string; backend: string; vendorId: number | null; productId: number | null };
+  buttons: Record<string, ButtonState>;
+  axes: Record<string, AxisState>;
+  motion: [number, number];
+  scroll: [number, number];
+  done: number;
+  total: number;
+}
+
 interface Snapshot {
+  devices: DeviceView[];
+  selected: string;
+  selectedKind: DeviceKind;
   phase: "setup" | "testing";
   settings: Record<string, unknown>;
   device: DeviceStatus;
@@ -124,6 +142,98 @@ function renderBoard(keys: KeyView[]): void {
   }
 }
 
+// ---- devices ----
+
+const KIND_ICON: Record<DeviceKind, string> = {
+  keyboard: "⌨", mouse: "🖱", gamepad: "🎮", wheel: "🛞", joystick: "🕹", other: "◻",
+};
+
+function hex4(n: number | null): string {
+  return n === null ? "????" : n.toString(16).toUpperCase().padStart(4, "0");
+}
+
+function renderDeviceList(s: Snapshot): void {
+  const list = el<HTMLUListElement>("device-list");
+  list.replaceChildren(...s.devices.map((d) => {
+    const li = document.createElement("li");
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("aria-current", String(d.info.id === s.selected));
+    b.title = `${d.info.name}\n${d.info.backend} · ${hex4(d.info.vendorId)}:${hex4(d.info.productId)}`;
+    const icon = document.createElement("span");
+    icon.textContent = KIND_ICON[d.info.kind];
+    const name = document.createElement("span");
+    name.className = "dev-name";
+    name.textContent = d.info.name;
+    const prog = document.createElement("span");
+    prog.className = "dev-progress";
+    prog.textContent = d.info.kind === "keyboard" ? "" : `${d.done}/${d.total}`;
+    const sub = document.createElement("span");
+    sub.className = "dev-sub";
+    sub.textContent = `${d.info.kind} · ${d.info.backend}`;
+    b.append(icon, name, prog, sub);
+    b.addEventListener("click", () => { invoke("select_device", { id: d.info.id }).catch(console.error); });
+    li.append(b);
+    return li;
+  }));
+}
+
+function renderDevicePanel(d: DeviceView): void {
+  const stats = el("mouse-stats");
+  stats.hidden = d.info.kind !== "mouse";
+  if (d.info.kind === "mouse") {
+    stats.innerHTML = "";
+    for (const [label, value] of [["Moved X", d.motion[0]], ["Moved Y", d.motion[1]], ["Scroll ↕", d.scroll[0]], ["Scroll ↔", d.scroll[1]]] as const) {
+      const span = document.createElement("span");
+      const b = document.createElement("b");
+      b.textContent = String(value);
+      span.append(`${label} `, b);
+      stats.append(span);
+    }
+  }
+  const buttons = el("buttons");
+  const names = Object.keys(d.buttons);
+  buttons.replaceChildren(...names.map((n) => {
+    const st = d.buttons[n];
+    const chip = document.createElement("div");
+    chip.className = "btn-chip";
+    chip.textContent = n;
+    chip.classList.toggle("pressed", st?.pressed === true);
+    chip.classList.toggle("tested", st?.tested === true);
+    return chip;
+  }));
+  if (names.length === 0) buttons.textContent = "Press a button to list it.";
+  const axes = el("axes");
+  const axisNames = Object.keys(d.axes);
+  el("axes-title").hidden = axisNames.length === 0 && d.info.kind === "mouse";
+  axes.replaceChildren(...axisNames.map((n) => {
+    const a = d.axes[n];
+    const wrap = document.createElement("div");
+    wrap.className = "axis";
+    if (!a) return wrap;
+    // Map −1…1 (bipolar) or 0…1 onto 0…100 % of the track.
+    const pos = (v: number): number => (a.bipolar ? (v + 1) / 2 : Math.max(v, 0)) * 100;
+    const tested = a.maxSeen >= 0.9 && (!a.bipolar || a.minSeen <= -0.9);
+    wrap.classList.toggle("tested", tested);
+    const label = document.createElement("div");
+    label.className = "name";
+    label.textContent = `${n}  ${a.value.toFixed(2)}`;
+    const track = document.createElement("div");
+    track.className = "track";
+    const seen = document.createElement("div");
+    seen.className = "seen";
+    seen.style.left = `${pos(a.minSeen)}%`;
+    seen.style.width = `${Math.max(pos(a.maxSeen) - pos(a.minSeen), 0)}%`;
+    const val = document.createElement("div");
+    val.className = "val";
+    val.style.left = `${pos(a.value)}%`;
+    track.append(seen, val);
+    wrap.append(label, track);
+    return wrap;
+  }));
+  if (axisNames.length === 0 && d.info.kind !== "mouse") axes.textContent = "Move a stick, trigger or pedal to list it.";
+}
+
 // ---- status ----
 
 function statusText(s: Snapshot): string {
@@ -213,7 +323,14 @@ function render(s: Snapshot): void {
   document.body.dataset["phase"] = s.phase;
   el("status").textContent = statusText(s);
   el("hint").textContent = hintText(s);
-  el("progress").textContent = `${s.done} / ${s.total} keys tested`;
+  const selected = s.devices.find((d) => d.info.id === s.selected);
+  const isKeyboard = s.selectedKind === "keyboard";
+  el("device-title").textContent = selected ? `${KIND_ICON[selected.info.kind]} ${selected.info.name}` : "";
+  el("progress").textContent = `${s.done} / ${s.total} ${isKeyboard ? "keys" : "controls"} tested`;
+  el("keyboard-view").hidden = !isKeyboard;
+  el("device-view").hidden = isKeyboard;
+  renderDeviceList(s);
+  if (selected && !isKeyboard) renderDevicePanel(selected);
   el("complete").hidden = !s.complete;
   const unmapped = el("unmapped");
   unmapped.hidden = s.unmapped.length === 0;

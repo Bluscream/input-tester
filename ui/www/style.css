@@ -107,6 +107,39 @@ main { padding: 16px 20px 32px; max-width: 1500px; margin: 0 auto; }
 .warn { color: #b45309; font-size: 12px; }
 .note { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
 
+.workspace { display: grid; grid-template-columns: 240px 1fr; gap: 16px; align-items: start; }
+body[data-phase="testing"] .workspace { grid-template-columns: 1fr; }
+@media (max-width: 800px) { .workspace { grid-template-columns: 1fr; } }
+.devices { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+.devices h2 { font-size: 14px; margin: 2px 4px 8px; }
+.devices ul { list-style: none; margin: 0; padding: 0; }
+.devices li button {
+  width: 100%; text-align: left; display: grid; grid-template-columns: 22px 1fr auto;
+  gap: 6px; align-items: center; border: 1px solid transparent; margin-bottom: 4px; padding: 6px 8px;
+}
+.devices li button[aria-current="true"] { border-color: var(--accent); }
+.devices .dev-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.devices .dev-sub { grid-column: 2 / 4; color: var(--muted); font-size: 11px; }
+.devices .dev-progress { color: var(--muted); font-size: 12px; }
+#device-title { font-weight: 600; margin-right: auto; padding-right: 12px; }
+.progress { gap: 12px; }
+#device-view h3 { font-size: 13px; color: var(--muted); margin: 14px 0 6px; }
+.buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.btn-chip {
+  min-width: 64px; padding: 8px 10px; border-radius: 6px; text-align: center; font-size: 12px;
+  border: 1px solid var(--line); background: var(--bg); position: relative;
+}
+.btn-chip.tested { border-color: var(--accent); }
+.btn-chip.tested::after { content: " ✓"; color: var(--accent); }
+.btn-chip.pressed { background: var(--held); color: #04131c; border-color: var(--held); }
+.axes { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+.axis { font-size: 12px; }
+.axis .track { position: relative; height: 14px; border-radius: 7px; background: var(--bg); border: 1px solid var(--line); overflow: hidden; }
+.axis .seen { position: absolute; top: 0; bottom: 0; background: color-mix(in srgb, var(--accent) 30%, transparent); }
+.axis .val { position: absolute; top: -1px; bottom: -1px; width: 4px; margin-left: -2px; background: var(--held); }
+.axis.tested .name::after { content: " ✓"; color: var(--accent); }
+.stats { display: flex; gap: 18px; font-variant-numeric: tabular-nums; margin-bottom: 4px; }
+.stats b { font-weight: 600; }
 .settings { margin-top: 16px; }
 .settings h2 { font-size: 15px; margin: 0 0 8px; }
 #settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }

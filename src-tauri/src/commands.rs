@@ -47,6 +47,11 @@ pub fn web_key(app: AppState<'_>, code: String, down: bool) {
 }
 
 #[tauri::command]
+pub fn select_device(app: AppState<'_>, id: String) {
+    app.select_device(&id);
+}
+
+#[tauri::command]
 pub fn quit(app: AppState<'_>) {
     app.quit();
 }

@@ -23,11 +23,18 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::lighting::{self, Command, DeviceStatus, Report};
+use crate::{
+    devices::{DeviceView, Devices},
+    lighting::{self, Command, DeviceStatus, Report},
+};
+use keytest_core::device::{DeviceId, DeviceKind};
+use keytest_input::devices::{DeviceEvent, DeviceMonitor};
 
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Frame interval while keys fade (~30 fps; also caps the `OpenRGB` update rate).
 const FADE_FRAME: Duration = Duration::from_millis(33);
+/// How long device input is batched before the UI is updated (~60 fps).
+const EMIT_BATCH: Duration = Duration::from_millis(16);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -50,6 +57,9 @@ struct Inner {
     test_id: u64,
     /// Exit-combo detection for window key events (the hook has its own).
     web_combo: ComboDetector,
+    devices: Devices,
+    /// Kept alive for its side effect: dropping it stops device discovery.
+    monitor: Option<DeviceMonitor>,
 }
 
 pub struct App {
@@ -61,6 +71,8 @@ pub struct App {
     me: Weak<Self>,
     /// A fade animation task is running.
     animating: AtomicBool,
+    /// A batched snapshot emit is scheduled (device input can arrive at 1000 Hz).
+    emit_pending: AtomicBool,
 }
 
 #[derive(Clone, Serialize)]
@@ -90,6 +102,9 @@ pub struct Snapshot {
     done: usize,
     total: usize,
     complete: bool,
+    devices: Vec<DeviceView>,
+    selected: DeviceId,
+    selected_kind: DeviceKind,
 }
 
 impl App {
@@ -114,18 +129,22 @@ impl App {
                     input_error: None,
                     test_id: 0,
                     web_combo: ComboDetector::new(),
+                    devices: Devices::new(),
+                    monitor: None,
                 }),
                 lighting,
                 handle,
                 settings_path,
                 me: me.clone(),
                 animating: AtomicBool::new(false),
+                emit_pending: AtomicBool::new(false),
             }
         });
         {
             let mut inner = app.lock();
             app.apply_capture(&mut inner);
             app.connect_lighting(&inner.settings);
+            inner.monitor = Some(app.start_monitor());
         }
         app.emit();
         app
@@ -181,6 +200,63 @@ impl App {
                 inner.input_error = Some(e.to_string());
             }
         }
+    }
+
+    fn start_monitor(&self) -> DeviceMonitor {
+        let (tx, rx) = mpsc::channel();
+        let monitor = DeviceMonitor::start(&tx);
+        let weak = self.me.clone();
+        std::thread::spawn(move || {
+            for event in rx {
+                let Some(app) = weak.upgrade() else { break };
+                app.on_device(event);
+            }
+        });
+        monitor
+    }
+
+    fn on_device(&self, event: DeviceEvent) {
+        let mut inner = self.lock();
+        if !inner.devices.apply(event) {
+            return;
+        }
+        // A fully tested device frees the machine; the result stays until "End test".
+        if inner.phase == Phase::Testing
+            && let Some((done, total)) = inner.devices.selected_progress()
+            && total > 0
+            && done == total
+            && let Some(hook) = &inner.hook
+        {
+            hook.disarm();
+        }
+        drop(inner);
+        self.emit_soon();
+    }
+
+    /// Selects the device to show and test (setup screen only).
+    pub fn select_device(&self, id: &str) {
+        {
+            let mut inner = self.lock();
+            if inner.phase == Phase::Testing || !inner.devices.select(id) {
+                return;
+            }
+        }
+        self.emit();
+    }
+
+    /// Emits a snapshot within one frame, batching bursts of device input into one.
+    fn emit_soon(&self) {
+        if self.emit_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = self.me.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(EMIT_BATCH).await;
+            if let Some(app) = weak.upgrade() {
+                app.emit_pending.store(false, Ordering::SeqCst);
+                app.emit();
+            }
+        });
     }
 
     fn rebuild_session(inner: &mut Inner) {
@@ -311,7 +387,7 @@ impl App {
     }
 
     pub fn start_test(self: &Arc<Self>) {
-        {
+        let s = {
             let mut inner = self.lock();
             if inner.phase == Phase::Testing {
                 return;
@@ -325,12 +401,21 @@ impl App {
             inner.test_id += 1;
             inner.session.reset();
             inner.web_combo.reset();
-            let s = inner.settings.clone();
+            inner.devices.reset_selected();
+            inner.settings.clone()
+        };
+        // Window first, without the app lock (these are Win32 calls), and before arming:
+        // Windows' focus workaround injects an Alt press that an armed hook would count.
+        self.set_window_mode(&s, true);
+        {
+            let inner = self.lock();
             let failsafe = Duration::from_secs(u64::from(s.input.failsafe_seconds));
+            // Testing a mouse needs its input: a swallowed click never reaches Raw Input.
+            let testing_mouse = inner.devices.selected().info.kind == DeviceKind::Mouse;
             if let Some(hook) = &inner.hook {
                 let blocking = Blocking {
                     keyboard: s.input.block_keyboard,
-                    mouse: s.input.block_mouse,
+                    mouse: s.input.block_mouse && !testing_mouse,
                 };
                 hook.arm(blocking, failsafe);
             }
@@ -340,7 +425,6 @@ impl App {
                     inner.session.led_colors(&s.lighting, Instant::now()),
                 ));
             }
-            self.set_window_mode(&s, true);
             // The backend enforces the failsafe on input events; this timer also ends the test
             // (window, lighting) when no input arrives at all.
             let (weak, id) = (Arc::downgrade(self), inner.test_id);
@@ -363,16 +447,18 @@ impl App {
     }
 
     fn end_test(&self, done: Option<mpsc::Sender<()>>) {
-        let mut inner = self.lock();
-        if inner.phase != Phase::Testing {
-            return;
-        }
-        inner.phase = Phase::Setup;
-        inner.test_id += 1; // cancels this test's failsafe timer
-        if let Some(hook) = &inner.hook {
-            hook.disarm();
-        }
-        let s = inner.settings.clone();
+        let s = {
+            let mut inner = self.lock();
+            if inner.phase != Phase::Testing {
+                return;
+            }
+            inner.phase = Phase::Setup;
+            inner.test_id += 1; // cancels this test's failsafe timer
+            if let Some(hook) = &inner.hook {
+                hook.disarm();
+            }
+            inner.settings.clone()
+        };
         self.send(Command::End {
             restore: s.lighting.restore_on_exit,
             done,
@@ -383,6 +469,7 @@ impl App {
     pub fn reset_test(&self) {
         let mut inner = self.lock();
         inner.session.reset();
+        inner.devices.reset_selected();
         if inner.phase == Phase::Testing && inner.device_connected() {
             self.send(Command::Apply(
                 inner
@@ -483,7 +570,12 @@ impl App {
                 tested: s.tested().contains(&k.code),
             })
             .collect();
-        let (done, total) = s.progress();
+        // Progress is the selected device's: the key session for keyboards, controls otherwise.
+        let (done, total) = inner
+            .devices
+            .selected_progress()
+            .unwrap_or_else(|| s.progress());
+        let selected = inner.devices.selected();
         Snapshot {
             phase: inner.phase,
             settings: inner.settings.clone(),
@@ -499,12 +591,17 @@ impl App {
             unmapped: s.mapping().unmapped.clone(),
             done,
             total,
-            complete: s.is_complete(),
+            complete: total > 0 && done == total,
+            devices: inner.devices.views(),
+            selected: selected.info.id.clone(),
+            selected_kind: selected.info.kind,
         }
     }
 
     fn emit(&self) {
-        if let Err(e) = self.handle.emit("snapshot", self.snapshot()) {
+        let snapshot = self.snapshot();
+        tracing::debug!(phase = ?snapshot.phase, done = snapshot.done, "emit snapshot");
+        if let Err(e) = self.handle.emit("snapshot", snapshot) {
             tracing::warn!("emitting snapshot failed: {e}");
         }
     }

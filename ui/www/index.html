@@ -22,15 +22,31 @@
         <p id="hint"></p>
       </section>
 
-      <section class="board-wrap">
-        <div class="progress"><span id="progress"></span><span id="complete" hidden>All keys OK</span></div>
-        <div id="board" class="board" aria-label="Keyboard"></div>
-        <p class="legend">
-          Key fill shows the LED colour (hue at full scale, opacity by brightness).
-          <span class="chip held"></span> held <span class="chip tested"></span> tested
-        </p>
-        <p id="unmapped" class="warn" hidden></p>
-      </section>
+      <div class="workspace">
+        <aside class="devices setup-only" aria-label="Devices">
+          <h2>Devices</h2>
+          <ul id="device-list"></ul>
+        </aside>
+        <section class="board-wrap">
+          <div class="progress"><span id="device-title"></span><span id="progress"></span><span id="complete" hidden>All tested</span></div>
+          <div id="keyboard-view">
+            <div id="board" class="board" aria-label="Keyboard"></div>
+            <p class="legend">
+              Key fill shows the LED colour (hue at full scale, opacity by brightness).
+              <span class="chip held"></span> held <span class="chip tested"></span> tested
+            </p>
+            <p id="unmapped" class="warn" hidden></p>
+          </div>
+          <div id="device-view" hidden>
+            <div id="mouse-stats" class="stats" hidden></div>
+            <h3>Buttons</h3>
+            <div id="buttons" class="buttons"></div>
+            <h3 id="axes-title">Axes</h3>
+            <div id="axes" class="axes"></div>
+            <p class="legend">Press every button; move every stick to both ends and every trigger or pedal all the way.</p>
+          </div>
+        </section>
+      </div>
 
       <section class="settings setup-only">
         <h2>Settings</h2>
