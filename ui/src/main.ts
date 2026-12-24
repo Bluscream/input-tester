@@ -351,9 +351,10 @@ function statusText(s: Snapshot): string {
 function hintText(s: Snapshot): string {
   const exit: string[] = [];
   const e = s.settings["exit"] as { ctrlQ: boolean; altF4: boolean };
+  exit.push("Alt + E");
   if (e.ctrlQ) exit.push("Ctrl + Q");
   if (e.altF4) exit.push("Alt + F4");
-  return `Press every key.${exit.length ? `   Exit: ${exit.join(" or ")}` : ""}`;
+  return `Skip: Alt + S   ·   Reset: Alt + R   ·   End: ${exit.join(" / ")}`;
 }
 
 // ---- settings form (field names are dotted paths into the settings object) ----

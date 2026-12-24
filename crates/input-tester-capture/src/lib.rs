@@ -26,7 +26,7 @@ pub mod devices;
 
 use input_tester_core::{
     KeyCode,
-    combo::{ComboDetector, ExitCombos},
+    combo::{Combo, ComboDetector, ExitCombos},
 };
 
 #[cfg(windows)]
@@ -54,6 +54,10 @@ pub enum InputEvent {
     Exit,
     /// The failsafe deadline passed during a test; blocking is already released.
     Failsafe,
+    /// Alt+S during a test: skip the device under test.
+    Skip,
+    /// Alt+R during a test: reset the progress of the device under test.
+    Reset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -150,7 +154,7 @@ impl Shared {
     fn on_key(&self, code: Option<KeyCode>, down: bool) -> bool {
         self.check_failsafe();
         let armed = self.armed.load(Ordering::SeqCst);
-        let exit = armed && {
+        let combo = if armed {
             let combos = ExitCombos {
                 ctrl_q: self.ctrl_q.load(Ordering::Relaxed),
                 alt_f4: self.alt_f4.load(Ordering::Relaxed),
@@ -159,16 +163,22 @@ impl Shared {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .on_key(code, down, combos)
+        } else {
+            None
         };
-        let swallow = exit || (armed && self.block_keyboard.load(Ordering::Relaxed));
-        if exit {
+        // The key that completes a shortcut is always swallowed.
+        let swallow = combo.is_some() || (armed && self.block_keyboard.load(Ordering::Relaxed));
+        if combo == Some(Combo::Exit) {
             self.disarm();
         }
         if let Some(code) = code {
             self.send(InputEvent::Key { code, down });
         }
-        if exit {
-            self.send(InputEvent::Exit);
+        match combo {
+            Some(Combo::Exit) => self.send(InputEvent::Exit),
+            Some(Combo::Skip) => self.send(InputEvent::Skip),
+            Some(Combo::Reset) => self.send(InputEvent::Reset),
+            None => {}
         }
         swallow
     }

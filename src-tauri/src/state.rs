@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use input_tester_capture::{Blocking, InputEvent, InputHook};
 use input_tester_core::{
     KeyCode, LedMapping, Rgb, Session, Settings,
-    combo::{ComboDetector, ExitCombos},
+    combo::{Combo, ComboDetector, ExitCombos},
     keys,
     settings::{Capture, ExitAction, LightingSettings, ReleaseMode},
 };
@@ -404,6 +404,14 @@ impl App {
                 tracing::warn!("failsafe timeout reached; ending the test");
                 self.stop_test();
             }
+            InputEvent::Skip => {
+                tracing::info!("Alt+S: skip device");
+                self.skip_device();
+            }
+            InputEvent::Reset => {
+                tracing::info!("Alt+R: reset device progress");
+                self.reset_test();
+            }
             InputEvent::Exit => {
                 tracing::info!("exit combo pressed");
                 let action = {
@@ -474,7 +482,7 @@ impl App {
         let Some(key) = keys::by_code(code) else {
             return;
         };
-        let exit = {
+        let combo = {
             let mut inner = self.lock();
             // Outside a test the hook reports every key. During a test the window's own events
             // also count, as a safety net: should the hook ever go deaf while the window is in
@@ -484,11 +492,18 @@ impl App {
                 return;
             }
             let combos = ExitCombos::from(&inner.settings.exit);
-            inner.phase == Phase::Testing && inner.web_combo.on_key(Some(key.code), down, combos)
+            if inner.phase == Phase::Testing {
+                inner.web_combo.on_key(Some(key.code), down, combos)
+            } else {
+                None
+            }
         };
         self.on_key(key.code, down);
-        if exit {
-            self.on_input(InputEvent::Exit);
+        match combo {
+            Some(Combo::Exit) => self.on_input(InputEvent::Exit),
+            Some(Combo::Skip) => self.on_input(InputEvent::Skip),
+            Some(Combo::Reset) => self.on_input(InputEvent::Reset),
+            None => {}
         }
     }
 

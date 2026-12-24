@@ -21,6 +21,17 @@ impl From<&ExitSettings> for ExitCombos {
     }
 }
 
+/// A completed test shortcut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Combo {
+    /// End the test: Ctrl+Q / Alt+F4 (if enabled) or Alt+E.
+    Exit,
+    /// Skip the device under test: Alt+S.
+    Skip,
+    /// Reset the progress of the device under test: Alt+R.
+    Reset,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ComboDetector {
     ctrl: [bool; 2],
@@ -37,24 +48,34 @@ impl ComboDetector {
         }
     }
 
-    /// Feeds one key event; returns `true` when it completes an enabled exit combo.
+    /// Feeds one key event; returns the shortcut it completes, if any.
     ///
     /// `code` is `None` for keys the table does not know, including `AltGr`'s phantom Ctrl,
-    /// which must not count as Ctrl (`AltGr`+Q types `@` on German layouts).
-    pub fn on_key(&mut self, code: Option<KeyCode>, down: bool, combos: ExitCombos) -> bool {
-        let Some(KeyCode(code)) = code else {
-            return false;
-        };
+    /// which must not count as Ctrl (`AltGr`+Q types `@` on German layouts). Alt+S/R/E use the
+    /// left Alt only: Right Alt is `AltGr` there, and `AltGr`+E types `€`.
+    pub fn on_key(
+        &mut self,
+        code: Option<KeyCode>,
+        down: bool,
+        combos: ExitCombos,
+    ) -> Option<Combo> {
+        let KeyCode(code) = code?;
+        let left_alt = self.alt[0];
         match code {
             "ControlLeft" => self.ctrl[0] = down,
             "ControlRight" => self.ctrl[1] = down,
             "AltLeft" => self.alt[0] = down,
             "AltRight" => self.alt[1] = down,
-            "KeyQ" if down => return combos.ctrl_q && self.ctrl.contains(&true),
-            "F4" if down => return combos.alt_f4 && self.alt.contains(&true),
+            "KeyQ" if down && combos.ctrl_q && self.ctrl.contains(&true) => {
+                return Some(Combo::Exit);
+            }
+            "F4" if down && combos.alt_f4 && self.alt.contains(&true) => return Some(Combo::Exit),
+            "KeyE" if down && left_alt => return Some(Combo::Exit),
+            "KeyS" if down && left_alt => return Some(Combo::Skip),
+            "KeyR" if down && left_alt => return Some(Combo::Reset),
             _ => {}
         }
-        false
+        None
     }
 
     /// Forgets all held modifiers (e.g. when a test starts).
@@ -72,10 +93,59 @@ mod tests {
         alt_f4: true,
     };
 
+    /// Whether the events complete an exit combo.
     fn feed(d: &mut ComboDetector, events: &[(Option<&'static str>, bool)], c: ExitCombos) -> bool {
+        first(d, events, c) == Some(Combo::Exit)
+    }
+
+    /// The first shortcut the events complete.
+    fn first(
+        d: &mut ComboDetector,
+        events: &[(Option<&'static str>, bool)],
+        c: ExitCombos,
+    ) -> Option<Combo> {
         events
             .iter()
-            .any(|&(code, down)| d.on_key(code.map(KeyCode), down, c))
+            .find_map(|&(code, down)| d.on_key(code.map(KeyCode), down, c))
+    }
+
+    #[test]
+    fn alt_s_r_e_skip_reset_and_end() {
+        for (key, combo) in [
+            ("KeyS", Combo::Skip),
+            ("KeyR", Combo::Reset),
+            ("KeyE", Combo::Exit),
+        ] {
+            let mut d = ComboDetector::default();
+            assert_eq!(
+                first(&mut d, &[(Some("AltLeft"), true), (Some(key), true)], ALL),
+                Some(combo)
+            );
+        }
+        // Not configurable: they work with Ctrl+Q and Alt+F4 both off.
+        let none = ExitCombos {
+            ctrl_q: false,
+            alt_f4: false,
+        };
+        let mut d = ComboDetector::default();
+        assert_eq!(
+            first(
+                &mut d,
+                &[(Some("AltLeft"), true), (Some("KeyE"), true)],
+                none
+            ),
+            Some(Combo::Exit)
+        );
+    }
+
+    // AltGr+E types € on German layouts; it must not end the test (nor AltGr+S/R act).
+    #[test]
+    fn altgr_letters_are_not_shortcuts() {
+        for key in ["KeyE", "KeyS", "KeyR"] {
+            let mut d = ComboDetector::default();
+            let ev = [(None, true), (Some("AltRight"), true), (Some(key), true)];
+            assert_eq!(first(&mut d, &ev, ALL), None, "AltGr+{key}");
+        }
     }
 
     #[test]
