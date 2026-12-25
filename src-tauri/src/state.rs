@@ -39,6 +39,9 @@ mod game;
 // reason.
 #[path = "quit.rs"]
 mod quit;
+// `--test`: starting the guided test once `OpenRGB` has settled; same reason.
+#[path = "test_start.rs"]
+mod test_start;
 
 /// Frame interval while keys fade (~30 fps; also caps the `OpenRGB` update rate).
 const FADE_FRAME: Duration = Duration::from_millis(33);

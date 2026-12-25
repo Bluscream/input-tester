@@ -495,6 +495,13 @@ impl Game {
         }
     }
 
+    /// Starts on `field` straight away (no choosing); the first key pressed in it is the first
+    /// reveal, safe as always.
+    #[must_use]
+    pub fn with_field(keys: &[LayoutKey], field: Field, seed: u64) -> Self {
+        Self::Playing(Box::new(Minesweeper::new(keys, field, seed)))
+    }
+
     fn fields(&self) -> impl Iterator<Item = &Minesweeper> {
         let (a, b) = match self {
             Self::Choosing { main, numpad, .. } => (Some(main.as_ref()), Some(numpad.as_ref())),

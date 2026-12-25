@@ -82,13 +82,22 @@ found as a running SDK server, a systemd user unit `openrgb.service`, a Flatpak,
 `~/.local/bin` (the most recently modified one, if there are several). **Start OpenRGB** starts the unit if there is one (so its own arguments
 apply), otherwise the program; launcher scripts are never run.
 
-`input-tester --version` and `--help` print and exit without opening the window; any other
-argument is refused the same way. `--keysweeper` (any letter case) opens straight into
-KeySweeper.
+Command line:
+
+| Option | Does |
+| :--- | :--- |
+| `--keysweeper` | Opens straight into KeySweeper, with the fields offered |
+| `--field letters\|numpad\|full` | Opens KeySweeper on that field (`letters`: number row to bottom letter row); implies `--keysweeper` |
+| `--test` | Starts the guided test of every device, once OpenRGB has connected (at most 15 s wait); not with `--keysweeper`/`--field` |
+| `-h`, `--help` / `-V`, `--version` | Print and exit without opening the window |
+
+Any other argument is refused without opening the window (exit status 2; on Windows in a
+message box unless the output is redirected). Option names are case-sensitive.
 
 Only one Input Tester runs at a time. Starting it again brings the open window to the front
-and the new process exits; with `--keysweeper` the open window also switches to KeySweeper
-(not during a test, which keeps the keyboard).
+and the new process exits. With `--keysweeper`, `--field` or `--test` the open window also
+switches: `--keysweeper` keeps a game that is already running, `--field` starts over unless
+the game is already on that field, and none of them interrupt a running test.
 
 The log is rewritten on every start: `$XDG_STATE_HOME/input-tester/input-tester.log` (usually
 `~/.local/state/input-tester/input-tester.log`) on Linux, `%TEMP%\input-tester.log` on Windows.

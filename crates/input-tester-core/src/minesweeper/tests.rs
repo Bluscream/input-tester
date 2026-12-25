@@ -36,6 +36,25 @@ fn the_first_key_pressed_picks_the_field() {
 }
 
 #[test]
+fn a_field_given_up_front_skips_choosing() {
+    let map = LedMapping::resolve(&koorui_mk104(), Layout::Auto);
+    let now = Instant::now();
+    for field in [Field::Main, Field::Numpad, Field::Full] {
+        let g = Game::with_field(&map.keys, field, 4);
+        assert_eq!(g.field(), Some(field));
+        assert!(g.mine_keys().is_empty(), "mines wait for the first reveal");
+    }
+    let mut g = Game::with_field(&map.keys, Field::Numpad, 4);
+    assert!(
+        !g.press(KeyCode("KeyG"), false, now),
+        "keys of the other fields do nothing"
+    );
+    assert!(g.press(KeyCode("Numpad5"), false, now));
+    assert_eq!(g.state(), GameState::Playing, "the first reveal is safe");
+    assert_eq!(g.mine_keys().len(), 3);
+}
+
+#[test]
 fn the_numpad_field_is_playable() {
     let map = LedMapping::resolve(&koorui_mk104(), Layout::Auto);
     let mut g = Minesweeper::new(&map.keys, Field::Numpad, 5);

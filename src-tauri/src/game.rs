@@ -8,25 +8,58 @@ use input_tester_core::minesweeper::{Field, Game, GameState, Hint};
 
 use super::{App, Inner, Phase};
 
-/// What a request to switch the game does, given whether one is running.
+/// A request to switch the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Switch {
-    /// The title click: on if off, off if on.
+    /// The title click: on (fields offered) if off, off if on.
     Toggle,
-    /// `--keysweeper`: on if off; a running game is kept as it is.
-    On,
+    /// `--keysweeper` / `--field`: on if off. A running game is kept, unless a field is asked
+    /// for and the game is not already on that field (then it starts over on it).
+    On(Option<Field>),
 }
 
-/// Whether the game runs after `switch`, or `None` when nothing changes. A test keeps the
-/// keyboard, so the game never starts or ends during one.
-fn switched(phase: Phase, running: bool, switch: Switch) -> Option<bool> {
+/// What a switch does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// Nothing.
+    Keep,
+    End,
+    /// A new game, on this field or with the fields offered.
+    New(Option<Field>),
+}
+
+/// The game as a switch sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Running {
+    No,
+    /// The fields are offered.
+    Choosing,
+    On(Field),
+}
+
+impl Running {
+    fn of(game: Option<&Game>) -> Self {
+        match game.map(Game::field) {
+            None => Self::No,
+            Some(None) => Self::Choosing,
+            Some(Some(field)) => Self::On(field),
+        }
+    }
+}
+
+/// What `switch` does to the game. A test keeps the keyboard, so the game never starts or
+/// ends during one.
+fn switched(phase: Phase, running: Running, switch: Switch) -> Change {
     if phase == Phase::Testing {
-        return None;
+        return Change::Keep;
     }
     match (switch, running) {
-        (Switch::Toggle, r) => Some(!r),
-        (Switch::On, false) => Some(true),
-        (Switch::On, true) => None,
+        (Switch::Toggle, Running::Choosing | Running::On(_)) => Change::End,
+        (Switch::Toggle, Running::No) => Change::New(None),
+        (Switch::On(None), Running::Choosing | Running::On(_)) => Change::Keep,
+        (Switch::On(Some(want)), Running::On(field)) if field == want => Change::Keep,
+        // Off, or a field asked for that the game is not on.
+        (Switch::On(want), _) => Change::New(want),
     }
 }
 
@@ -36,22 +69,27 @@ impl App {
         self.switch_game(Switch::Toggle);
     }
 
-    /// Opens `KeySweeper` (`--keysweeper`) unless it is already open; not during a test.
-    pub fn open_game(&self) {
-        self.switch_game(Switch::On);
+    /// Opens `KeySweeper` (`--keysweeper`, `--field`), on `field` if given; not during a test.
+    pub fn open_game(&self, field: Option<Field>) {
+        self.switch_game(Switch::On(field));
     }
 
     fn switch_game(&self, switch: Switch) {
         {
             let mut inner = self.lock();
-            match switched(inner.phase, inner.game.is_some(), switch) {
-                None => return,
-                Some(false) => Self::end_game(&mut inner),
-                Some(true) => {
+            match switched(inner.phase, Running::of(inner.game.as_ref()), switch) {
+                Change::Keep => return,
+                Change::End => Self::end_game(&mut inner),
+                Change::New(field) => {
                     // The game does not lock the keyboard (the header's Lock toggle does): the
                     // hook observes every key anyway.
-                    inner.game = Some(Self::new_game(&inner));
-                    tracing::info!("minesweeper on");
+                    inner.game = Some(match field {
+                        None => Self::new_game(&inner),
+                        Some(field) => {
+                            Game::with_field(&inner.session.mapping().keys, field, Self::seed())
+                        }
+                    });
+                    tracing::info!(?field, "minesweeper on");
                 }
             }
             self.push_lighting(&inner, Instant::now());
@@ -122,12 +160,15 @@ impl App {
 
     /// A new game; the first key pressed picks the field.
     fn new_game(inner: &Inner) -> Game {
-        // Seconds-and-nanos of the clock are a fine seed for an easter egg.
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1, |d| d.as_secs() ^ u64::from(d.subsec_nanos()));
         tracing::info!("minesweeper: new game, fields offered");
-        Game::new(&inner.session.mapping().keys, seed)
+        Game::new(&inner.session.mapping().keys, Self::seed())
+    }
+
+    /// Seconds-and-nanos of the clock are a fine seed for an easter egg.
+    fn seed() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_secs() ^ u64::from(d.subsec_nanos()))
     }
 
     /// Feeds a key press to the game. Returns `true` if the game took it.
@@ -172,29 +213,65 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{Phase, Switch, switched};
+    use super::{Change, Field, Phase, Running, Switch, switched};
+
+    const SETUP: Phase = Phase::Setup;
+    const CHOOSING: Running = Running::Choosing;
+    const NONE: Running = Running::No;
 
     #[test]
     fn keysweeper_switch_opens_but_never_closes() {
-        assert_eq!(switched(Phase::Setup, false, Switch::On), Some(true));
+        assert_eq!(switched(SETUP, NONE, Switch::On(None)), Change::New(None));
+        for running in [CHOOSING, Running::On(Field::Numpad)] {
+            assert_eq!(
+                switched(SETUP, running, Switch::On(None)),
+                Change::Keep,
+                "a running game is kept, not restarted"
+            );
+        }
+    }
+
+    #[test]
+    fn field_switch_starts_on_that_field() {
+        let numpad = Switch::On(Some(Field::Numpad));
         assert_eq!(
-            switched(Phase::Setup, true, Switch::On),
-            None,
-            "a running game is kept, not restarted"
+            switched(SETUP, NONE, numpad),
+            Change::New(Some(Field::Numpad))
+        );
+        assert_eq!(
+            switched(SETUP, CHOOSING, numpad),
+            Change::New(Some(Field::Numpad)),
+            "the offered fields give way to the asked one"
+        );
+        assert_eq!(
+            switched(SETUP, Running::On(Field::Main), numpad),
+            Change::New(Some(Field::Numpad)),
+            "another field starts over on the asked one"
+        );
+        assert_eq!(
+            switched(SETUP, Running::On(Field::Numpad), numpad),
+            Change::Keep,
+            "a game already on that field is kept"
         );
     }
 
     #[test]
     fn title_click_toggles() {
-        assert_eq!(switched(Phase::Setup, false, Switch::Toggle), Some(true));
-        assert_eq!(switched(Phase::Setup, true, Switch::Toggle), Some(false));
+        assert_eq!(switched(SETUP, NONE, Switch::Toggle), Change::New(None));
+        for running in [CHOOSING, Running::On(Field::Full)] {
+            assert_eq!(switched(SETUP, running, Switch::Toggle), Change::End);
+        }
     }
 
     #[test]
     fn nothing_changes_during_a_test() {
-        for running in [false, true] {
-            for switch in [Switch::On, Switch::Toggle] {
-                assert_eq!(switched(Phase::Testing, running, switch), None);
+        for running in [NONE, CHOOSING, Running::On(Field::Main)] {
+            for switch in [
+                Switch::On(None),
+                Switch::On(Some(Field::Full)),
+                Switch::Toggle,
+            ] {
+                assert_eq!(switched(Phase::Testing, running, switch), Change::Keep);
             }
         }
     }

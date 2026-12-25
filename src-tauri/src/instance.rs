@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Manager, Wry, plugin::TauriPlugin};
 
-use crate::cli::{self, SecondStart};
+use crate::cli::{self, Mode};
 use crate::state::App;
 
 /// The plugin; register it before any other so a second start exits before doing anything.
@@ -13,16 +13,25 @@ pub fn plugin() -> TauriPlugin<Wry> {
     tauri_plugin_single_instance::init(|app, argv, _cwd| on_second_start(app, &argv))
 }
 
+/// Puts the app in the view the command line asked for (at launch, or from a second start).
+/// `Normal` leaves the current view as it is.
+pub fn apply(state: &Arc<App>, mode: Mode) {
+    match mode {
+        Mode::Normal => {}
+        Mode::KeySweeper(field) => state.open_game(field),
+        Mode::Test => state.start_test_when_ready(),
+    }
+}
+
 /// Runs in the open instance when Input Tester is started again.
 fn on_second_start(app: &AppHandle, argv: &[String]) {
-    let action = cli::second_start(argv);
-    tracing::info!(?action, ?argv, "started again: handled by this window");
-    if action == SecondStart::KeySweeper
-        && let Some(state) = app.try_state::<Arc<App>>()
-    {
-        state.open_game();
-    }
+    let mode = cli::second_start(argv);
+    tracing::info!(?mode, ?argv, "started again: handled by this window");
+    // To the front first: a test then takes the window over from there.
     bring_to_front(app);
+    if let Some(state) = app.try_state::<Arc<App>>() {
+        apply(&state, mode);
+    }
 }
 
 fn bring_to_front(app: &AppHandle) {

@@ -185,8 +185,8 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `--help`, `--version` and refused arguments return here, before the single-instance
     // check, so they never reach an Input Tester that is already open.
-    let keysweeper = match cli::parse(&args) {
-        Cli::Run { keysweeper } => keysweeper,
+    let mode = match cli::parse(&args) {
+        Cli::Run(mode) => mode,
         Cli::Print(text) => {
             print!("{text}");
             // No console on Windows (GUI subsystem): show it instead.
@@ -232,13 +232,11 @@ fn main() -> anyhow::Result<()> {
             log_file.open();
             let dir = app.path().app_config_dir()?;
             let path = dir.join("settings.json");
-            tracing::info!(settings = %path.display(), keysweeper, "starting");
+            tracing::info!(settings = %path.display(), ?mode, "starting");
             migrate_settings(&dir, &path);
             let settings = load_settings(&path);
             let state = App::new(app.handle().clone(), path, settings);
-            if keysweeper {
-                state.open_game();
-            }
+            instance::apply(&state, mode);
             app.manage(state);
             #[cfg(unix)]
             quit_on_signals(app.handle().clone());
