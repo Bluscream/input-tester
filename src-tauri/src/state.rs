@@ -36,7 +36,9 @@ use input_tester_core::minesweeper::{Game, GameView};
 #[path = "game.rs"]
 mod game;
 
-const RESTORE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long quitting waits for the lighting worker: its own overall bound plus a margin.
+const RESTORE_TIMEOUT: Duration =
+    crate::lighting::END_BUDGET.saturating_add(Duration::from_millis(500));
 /// Frame interval while keys fade (~30 fps; also caps the `OpenRGB` update rate).
 const FADE_FRAME: Duration = Duration::from_millis(33);
 /// LED colour of keys outside the minefield while the game is on.
@@ -87,6 +89,8 @@ pub struct App {
     me: Weak<Self>,
     /// A fade animation task is running.
     animating: AtomicBool,
+    /// Quitting has started (a second request exits at once).
+    quitting: AtomicBool,
     /// A batched snapshot emit is scheduled (device input can arrive at 1000 Hz).
     emit_pending: AtomicBool,
 }
@@ -165,6 +169,7 @@ impl App {
                 settings_path,
                 me: me.clone(),
                 animating: AtomicBool::new(false),
+                quitting: AtomicBool::new(false),
                 emit_pending: AtomicBool::new(false),
             }
         });
@@ -766,8 +771,34 @@ impl App {
         self.emit();
     }
 
-    /// Ends any test, gives the keyboard its own lighting back (waiting briefly), then exits.
+    /// Ends any test, gives the keyboard its own lighting back, then exits. Returns at once:
+    /// the window is hidden and the waiting happens on a worker thread, so the UI thread never
+    /// blocks. A second request while that runs exits immediately.
     pub fn quit(&self) {
+        if self.quitting.swap(true, Ordering::SeqCst) {
+            tracing::warn!("quit requested again: exiting now");
+            self.handle.exit(0);
+            return;
+        }
+        if let Some(window) = self.handle.get_webview_window("main")
+            && let Err(e) = window.hide()
+        {
+            tracing::debug!("hiding the window on quit failed: {e}");
+        }
+        let me = self.me.upgrade();
+        let spawned = me.map(|me| {
+            std::thread::Builder::new()
+                .name("quit".into())
+                .spawn(move || me.finish_quit())
+        });
+        if !matches!(spawned, Some(Ok(_))) {
+            tracing::warn!("no quit thread; restoring on this thread");
+            self.finish_quit();
+        }
+    }
+
+    /// The blocking part of [`Self::quit`].
+    fn finish_quit(&self) {
         let (tx, rx) = mpsc::channel();
         // Release first: ending a test must not re-arm the lock while exiting.
         {

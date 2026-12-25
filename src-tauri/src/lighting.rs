@@ -203,8 +203,13 @@ struct Stash {
     saved: Saved,
 }
 
-/// How long one restore over a fresh connection may take (quit waits a few seconds in all).
-const STASH_RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long each step of a restore may take: the restore over the live connection, and
+/// connecting and restoring again over a fresh one.
+const STEP_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// The most an `End` (quit) may take in all, every restore attempt included; `App::quit` waits
+/// this long plus a margin. Three steps fit with room to spare.
+pub const END_BUDGET: Duration = Duration::from_secs(5);
 
 /// The original lighting of `target` after a take-over that read `taken` from the device:
 /// an unrestored stash of the same target wins, since after a failed restore the device shows
@@ -241,7 +246,7 @@ pub fn spawn(report: impl Fn(Report) + Send + Sync + 'static) -> mpsc::Unbounded
                         let r = retry.take().map_or(0, |r| r.failures);
                         tracing::info!(attempt = r + 1, "openrgb: reconnecting");
                         let Some((host, port, device)) = target.clone() else { continue };
-                        retry = attempt(Command::Connect { host, port, device }, &mut conn, &mut stash, &report, r).await;
+                        retry = attempt(Command::Connect { host, port, device }, &mut conn, &mut stash, &report, r, true).await;
                         continue;
                     }
                 }
@@ -274,7 +279,7 @@ pub fn spawn(report: impl Fn(Report) + Send + Sync + 'static) -> mpsc::Unbounded
                 Command::Apply(_) => {}
             }
             let wanted = target.is_some();
-            if let Some(r) = attempt(cmd, &mut conn, &mut stash, &report, 0).await
+            if let Some(r) = attempt(cmd, &mut conn, &mut stash, &report, 0, wanted).await
                 && wanted
             {
                 retry = Some(r);
@@ -292,6 +297,7 @@ async fn attempt(
     stash: &mut Option<Stash>,
     report: &impl Fn(Report),
     failures: usize,
+    retrying: bool,
 ) -> Option<Retry> {
     let e = handle(cmd, conn, stash, report).await.err()?;
     if let Some(unsupported) = e.downcast_ref::<NoLiveMode>() {
@@ -321,7 +327,11 @@ async fn attempt(
     let delay = BACKOFF[failures.min(BACKOFF.len() - 1)];
     tracing::warn!("openrgb: {e:#}; retrying in {}s", delay.as_secs());
     report(Report::Status(DeviceStatus::Error {
-        message: format!("{e:#} (reconnecting automatically)"),
+        message: if retrying {
+            format!("{e:#} (reconnecting automatically)")
+        } else {
+            format!("{e:#}")
+        },
         unreachable: e.downcast_ref::<Unreachable>().is_some(),
     }));
     Some(Retry {
@@ -381,11 +391,22 @@ async fn handle(
             }
         }
         Command::End { restore, done } => {
-            let mut result = end_with_retry(conn, restore, stash, report).await;
-            // Quitting during the reconnect backoff: the stash is all that is left.
-            if restore && result.is_ok() {
-                result = restore_stash(stash, report).await;
-            }
+            let work = async {
+                let mut result = end_with_retry(conn, restore, stash, report).await;
+                // Quitting during the reconnect backoff: the stash is all that is left.
+                if restore && result.is_ok() {
+                    result = restore_stash(stash, report).await;
+                }
+                result
+            };
+            let result = tokio::time::timeout(END_BUDGET, work)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(anyhow!(
+                        "restoring the lighting took longer than {}s",
+                        END_BUDGET.as_secs()
+                    ))
+                });
             if let Some(done) = done {
                 // The waiter may have given up (exit timeout); nothing to do then.
                 let _ = done.send(());
@@ -504,8 +525,13 @@ async fn end_with_retry(
     stash: &mut Option<Stash>,
     report: &impl Fn(Report),
 ) -> Result<()> {
-    let Err(first) = end(conn.as_mut(), restore, report).await else {
-        return Ok(());
+    // A stuck connection must not eat the whole quit budget; `end` keeps the saved state
+    // until it succeeded, so a cut-off attempt can still be retried.
+    let first = match tokio::time::timeout(STEP_TIMEOUT, end(conn.as_mut(), restore, report)).await
+    {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(e)) => e,
+        Err(_) => anyhow!("restoring the lighting timed out"),
     };
     if !restore {
         return Err(first);
@@ -525,18 +551,15 @@ async fn end_with_retry(
         .with_context(|| format!("{first:#}; then restoring over a new connection"))
 }
 
-/// Restores a stashed lighting over a fresh connection, within [`STASH_RESTORE_TIMEOUT`].
+/// Restores a stashed lighting over a fresh connection, each step within [`STEP_TIMEOUT`].
 /// On failure the stash is kept.
 async fn restore_stash(stash: &mut Option<Stash>, report: &impl Fn(Report)) -> Result<()> {
     let Some(Stash { target, saved }) = stash.take() else {
         return Ok(());
     };
     let (host, port, device) = &target;
-    let connected = tokio::time::timeout(
-        STASH_RESTORE_TIMEOUT,
-        connect(host, *port, device.as_deref()),
-    )
-    .await;
+    let connected =
+        tokio::time::timeout(STEP_TIMEOUT, connect(host, *port, device.as_deref())).await;
     let mut fresh = match connected {
         Ok(Ok((fresh, _))) => fresh,
         Ok(Err(e)) => {
@@ -549,8 +572,7 @@ async fn restore_stash(stash: &mut Option<Stash>, report: &impl Fn(Report)) -> R
         }
     };
     fresh.saved = Some(saved);
-    let restored =
-        tokio::time::timeout(STASH_RESTORE_TIMEOUT, end(Some(&mut fresh), true, report)).await;
+    let restored = tokio::time::timeout(STEP_TIMEOUT, end(Some(&mut fresh), true, report)).await;
     let result = match restored {
         Ok(r) => r.context("restoring the lighting over a new connection"),
         Err(_) => Err(anyhow!(
