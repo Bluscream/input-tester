@@ -41,7 +41,6 @@
 | 🖱️ **Mice** | Each mouse separately: five buttons, movement, and vertical and horizontal scroll. |
 | ▶️ **Full Test** | Goes through every device in turn, advancing when one is complete, with Skip (Alt + S), Reset (Alt + R), End (Alt + E) and a results summary. |
 | 🔒 **Lock** | A header toggle that locks the keyboard to the app (other apps get no keys), always with a failsafe. Tests can also block keyboard and mouse system-wide, fullscreen and always on top. |
-| 💣 **KeySweeper** | Click the title for Minesweeper on your keyboard's LEDs: the main block, the number pad, or (start with Ins … PgDn) the whole keyboard. |
 
 ## 📸 Screenshots
 
@@ -66,20 +65,6 @@ Grab the latest build from **[Releases](https://github.com/Bluscream/input-teste
 
 For RGB feedback, run [OpenRGB](https://openrgb.org) with its SDK server enabled (default
 port 6742). If it is missing or stopped, the app offers to install or start it.
-
-## 🛟 Safety
-
-Blocking input is powerful, so there are several independent ways out:
-
-- **Alt + E**, **Ctrl + Q** or **Alt + F4** ends the test and releases the Lock. Alt + E
-  always works; the other two can be switched off in Settings.
-- A **failsafe** releases all input (test blocking and the Lock) after a configurable time, at
-  most **10 minutes**. It is enforced inside the input layer itself, so it works even if the
-  app hangs.
-- If the app's input handling ever panics, it releases everything and keeps running.
-- Input is released automatically as soon as **every key or control has been tested**.
-- **Ctrl+Alt+Del** always works on Windows. On Linux, the kernel drops the input grab if the
-  app crashes or is killed.
 
 ## 🧭 Platform support
 
