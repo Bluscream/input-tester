@@ -221,10 +221,13 @@ impl UnitState {
             "inactive" => Some(format!("{SYSTEMD_UNIT} stopped; {journal}.")),
             // With Restart=on-failure a crashing unit cycles through "activating": restarts
             // since Start began mean it keeps dying.
-            _ if self.restarts > restarts_at_start => Some(format!(
-                "{SYSTEMD_UNIT} keeps crashing ({} restarts); {journal}.",
-                self.restarts - restarts_at_start
-            )),
+            _ if self.restarts > restarts_at_start => {
+                let n = self.restarts - restarts_at_start;
+                let restarts = if n == 1 { "restart" } else { "restarts" };
+                Some(format!(
+                    "{SYSTEMD_UNIT} keeps crashing ({n} {restarts}); {journal}."
+                ))
+            }
             _ => None,
         }
     }
@@ -257,19 +260,24 @@ fn systemd_unit() -> bool {
     unit_state().is_some_and(|u| u.usable())
 }
 
-/// The first executable `OpenRGB` `AppImage` in `dirs`, by file name order.
+/// The `OpenRGB` `AppImage` to start from `dirs`: executable `AppImage`s only (no scripts).
+///
+/// The rule: the most recently modified one across all the folders (a fresh download or
+/// build wins over an old copy); equal times go to the first by path.
 fn appimage_in(dirs: &[PathBuf]) -> Option<PathBuf> {
-    dirs.iter().find_map(|dir| {
-        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
-            .ok()?
-            .filter_map(Result::ok)
-            .filter(|e| is_openrgb_appimage(&e.file_name()))
-            .map(|e| e.path())
-            .filter(|p| is_executable(p) && is_program(p))
-            .collect();
-        found.sort();
-        found.into_iter().next()
-    })
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = dirs
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|e| is_openrgb_appimage(&e.file_name()))
+        .map(|e| e.path())
+        .filter(|p| is_executable(p) && is_program(p))
+        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .collect();
+    // Newest first; among equal times, the first path.
+    found.sort_by(|(ta, pa), (tb, pb)| tb.cmp(ta).then_with(|| pa.cmp(pb)));
+    found.into_iter().next().map(|(_, p)| p)
 }
 
 #[cfg(unix)]
@@ -475,9 +483,26 @@ mod tests {
         )?; // a script
         write(&apps.join("openrgb-b.AppImage"), elf, 0o755)?;
         write(&apps.join("openrgb-a.AppImage"), elf, 0o755)?;
-        let found = appimage_in(&[empty, apps.clone(), root.join("missing")]);
+        let dirs = [empty.clone(), apps.clone(), root.join("missing")];
+        // One fixed time for both, so they really tie.
+        let old = std::time::SystemTime::now() - Duration::from_secs(100);
+        let set_time = |path: &Path| -> std::io::Result<()> {
+            std::fs::File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(old)
+        };
+        // Same age: the first by path.
+        for name in ["openrgb-a.AppImage", "openrgb-b.AppImage"] {
+            set_time(&apps.join(name))?;
+        }
+        let tie = appimage_in(&dirs);
+        // A newer copy wins, wherever it is (`openrgb-mk104` beats an old `openrgb`).
+        write(&empty.join("openrgb-new.AppImage"), elf, 0o755)?;
+        let newest = appimage_in(&dirs);
         std::fs::remove_dir_all(&root)?;
-        assert_eq!(found, Some(apps.join("openrgb-a.AppImage")));
+        assert_eq!(tie, Some(apps.join("openrgb-a.AppImage")));
+        assert_eq!(newest, Some(empty.join("openrgb-new.AppImage")));
         Ok(())
     }
 
@@ -623,6 +648,11 @@ mod tests {
                 2
             )
             .is_some_and(|m| m.contains("keeps crashing (2 restarts)")),
+            "Restart=on-failure looping"
+        );
+        assert!(
+            down("ActiveState=activating\nNRestarts=3", 2)
+                .is_some_and(|m| m.contains("keeps crashing (1 restart)")),
             "Restart=on-failure looping"
         );
     }
