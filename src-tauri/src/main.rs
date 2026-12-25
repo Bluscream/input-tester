@@ -3,11 +3,13 @@
 // No console window in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cli;
 #[cfg(windows)]
 mod cli_message;
 mod commands;
 mod devices;
 mod hidraw;
+mod instance;
 mod lighting;
 mod openrgb_setup;
 mod run;
@@ -17,13 +19,15 @@ mod taskbar_icon;
 
 use std::{
     ffi::OsString,
+    io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use input_tester_core::Settings;
 use tauri::{Manager, RunEvent};
 
+use crate::cli::Cli;
 use crate::state::App;
 
 /// The config folder name used before the rename to Input Tester.
@@ -145,40 +149,44 @@ fn forces_exit(first: std::time::Instant, now: std::time::Instant) -> bool {
     now.saturating_duration_since(first) >= FORCE_AFTER
 }
 
-/// What the command line asks for. The app takes no arguments; anything else is answered
-/// without starting the GUI (or touching the log, settings or devices).
-#[derive(Debug, PartialEq, Eq)]
-enum Cli {
-    Run,
-    /// Print this to stdout and exit successfully.
-    Print(String),
-    /// Print this to stderr and exit with status 2.
-    Fail(String),
+/// The log file once it is open (shared by every clone); until then lines reach stderr only.
+#[derive(Clone, Default)]
+struct LateFile(Arc<Mutex<Option<std::fs::File>>>);
+
+impl LateFile {
+    fn file(&self) -> MutexGuard<'_, Option<std::fs::File>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Creates (truncates) the log file and sends the log there from now on.
+    fn open(&self) {
+        let path = log_path();
+        match std::fs::File::create(&path) {
+            Ok(file) => {
+                *self.file() = Some(file);
+                tracing::info!(log = %path.display(), "logging");
+            }
+            Err(e) => tracing::warn!("cannot write the log to {}: {e}", path.display()),
+        }
+    }
 }
 
-const USAGE: &str = "Usage: input-tester [--help | --version]\n\n\
-    Without arguments, starts Input Tester (a window; reads every input device).\n\
-    \x20 -h, --help     show this help and exit\n\
-    \x20 -V, --version  show the version and exit\n";
+impl Write for LateFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file().as_mut().map_or(Ok(buf.len()), |f| f.write(buf))
+    }
 
-fn cli(args: &[String]) -> Cli {
-    match args {
-        [] => Cli::Run,
-        [a] if a == "--help" || a == "-h" => Cli::Print(USAGE.to_owned()),
-        [a] if a == "--version" || a == "-V" => {
-            Cli::Print(format!("input-tester {}\n", env!("CARGO_PKG_VERSION")))
-        }
-        _ => Cli::Fail(format!(
-            "input-tester: unexpected arguments: {}\n\n{USAGE}",
-            args.join(" ")
-        )),
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file().as_mut().map_or(Ok(()), Write::flush)
     }
 }
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match cli(&args) {
-        Cli::Run => {}
+    // `--help`, `--version` and refused arguments return here, before the single-instance
+    // check, so they never reach an Input Tester that is already open.
+    let keysweeper = match cli::parse(&args) {
+        Cli::Run { keysweeper } => keysweeper,
         Cli::Print(text) => {
             print!("{text}");
             // No console on Windows (GUI subsystem): show it instead.
@@ -192,41 +200,46 @@ fn main() -> anyhow::Result<()> {
             cli_message::show(&text, true);
             std::process::exit(2);
         }
+    };
+    // Release builds have no console, so the log also goes to a file (overwritten per start),
+    // opened in `setup`: a second start exits before that and leaves the open one's log alone.
+    let log_file = LateFile::default();
+    {
+        use tracing_subscriber::fmt::writer::MakeWriterExt;
+        let writer = log_file.clone();
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "info".into()),
+            )
+            .with_ansi(false)
+            .with_writer(std::io::stderr.and(move || writer.clone()))
+            .init();
     }
-    // Release builds have no console, so the log also goes to a file (overwritten per start).
-    let log_path = log_path();
-    let log_file = std::fs::File::create(&log_path).ok();
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .with_ansi(false);
-    match log_file {
-        Some(file) => {
-            use tracing_subscriber::fmt::writer::MakeWriterExt;
-            builder
-                .with_writer(std::io::stderr.and(std::sync::Mutex::new(file)))
-                .init();
-        }
-        None => builder.init(),
-    }
-    tracing::info!(log = %log_path.display(), "logging");
     // Panics on any thread end up in the log too.
     std::panic::set_hook(Box::new(|info| tracing::error!("panic: {info}")));
 
     let app = tauri::Builder::default()
+        // First, so a second start hands over its arguments and exits before anything else.
+        .plugin(instance::plugin())
         // tao registers raw keyboard input for "device events" by default. With raw keyboard
         // input registered, the process's own low-level keyboard hook received no keys while
         // its window was in front, breaking blocking and the exit combos. The app does not
         // use device events, so turn them off.
         .device_event_filter(tauri::DeviceEventFilter::Always)
-        .setup(|app| {
+        .setup(move |app| {
+            // Plugins have run: this is the only instance.
+            log_file.open();
             let dir = app.path().app_config_dir()?;
             let path = dir.join("settings.json");
-            tracing::info!(settings = %path.display(), "starting");
+            tracing::info!(settings = %path.display(), keysweeper, "starting");
             migrate_settings(&dir, &path);
             let settings = load_settings(&path);
-            app.manage(App::new(app.handle().clone(), path, settings));
+            let state = App::new(app.handle().clone(), path, settings);
+            if keysweeper {
+                state.open_game();
+            }
+            app.manage(state);
             #[cfg(unix)]
             quit_on_signals(app.handle().clone());
             Ok(())
@@ -296,22 +309,11 @@ mod tests {
         assert!(forces_exit(first, first + FORCE_AFTER));
     }
 
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|a| (*a).to_owned()).collect()
-    }
-
     #[test]
-    fn command_line() {
-        assert_eq!(cli(&[]), Cli::Run);
-        assert_eq!(
-            cli(&args(&["--version"])),
-            Cli::Print(format!("input-tester {}\n", env!("CARGO_PKG_VERSION")))
-        );
-        assert_eq!(cli(&args(&["-V"])), cli(&args(&["--version"])));
-        assert!(matches!(cli(&args(&["--help"])), Cli::Print(t) if t.starts_with("Usage:")));
-        assert!(matches!(cli(&args(&["-h"])), Cli::Print(_)));
-        assert!(matches!(cli(&args(&["--verbose"])), Cli::Fail(t) if t.contains("--verbose")));
-        assert!(matches!(cli(&args(&["--version", "x"])), Cli::Fail(_)));
+    fn log_lines_before_the_file_opens_are_accepted() {
+        let mut late = LateFile::default();
+        assert_eq!(late.write(b"early line\n").ok(), Some(11));
+        assert!(late.flush().is_ok());
     }
 
     #[test]

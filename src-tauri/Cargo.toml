@@ -14,12 +14,16 @@ tauri-build = { version = "2", features = [] }
 input-tester-core = { path = "../crates/input-tester-core" }
 input-tester-capture = { path = "../crates/input-tester-capture" }
 anyhow = "1"
+clap = { version = "4", features = ["derive"] }
 # Our own crate, not on crates.io; pinned to an audited commit.
 dep-install = { git = "https://github.com/Bluscream/dep-install", rev = "a8bb3d8" }
 openrgb2 = "0.4.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["image-png"] }
+# One window per user: a second start hands its arguments to the running one (named mutex on
+# Windows, D-Bus on Linux).
+tauri-plugin-single-instance = "2"
 tokio = { version = "1", features = ["macros", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

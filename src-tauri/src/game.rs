@@ -8,21 +8,51 @@ use input_tester_core::minesweeper::{Field, Game, GameState, Hint};
 
 use super::{App, Inner, Phase};
 
+/// What a request to switch the game does, given whether one is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Switch {
+    /// The title click: on if off, off if on.
+    Toggle,
+    /// `--keysweeper`: on if off; a running game is kept as it is.
+    On,
+}
+
+/// Whether the game runs after `switch`, or `None` when nothing changes. A test keeps the
+/// keyboard, so the game never starts or ends during one.
+fn switched(phase: Phase, running: bool, switch: Switch) -> Option<bool> {
+    if phase == Phase::Testing {
+        return None;
+    }
+    match (switch, running) {
+        (Switch::Toggle, r) => Some(!r),
+        (Switch::On, false) => Some(true),
+        (Switch::On, true) => None,
+    }
+}
+
 impl App {
     /// Starts Minesweeper on the keyboard, or ends it.
     pub fn toggle_game(&self) {
+        self.switch_game(Switch::Toggle);
+    }
+
+    /// Opens `KeySweeper` (`--keysweeper`) unless it is already open; not during a test.
+    pub fn open_game(&self) {
+        self.switch_game(Switch::On);
+    }
+
+    fn switch_game(&self, switch: Switch) {
         {
             let mut inner = self.lock();
-            if inner.phase == Phase::Testing {
-                return;
-            }
-            if inner.game.is_some() {
-                Self::end_game(&mut inner);
-            } else {
-                // The game does not lock the keyboard (the header's Lock toggle does): the
-                // hook observes every key anyway.
-                inner.game = Some(Self::new_game(&inner));
-                tracing::info!("minesweeper on");
+            match switched(inner.phase, inner.game.is_some(), switch) {
+                None => return,
+                Some(false) => Self::end_game(&mut inner),
+                Some(true) => {
+                    // The game does not lock the keyboard (the header's Lock toggle does): the
+                    // hook observes every key anyway.
+                    inner.game = Some(Self::new_game(&inner));
+                    tracing::info!("minesweeper on");
+                }
             }
             self.push_lighting(&inner, Instant::now());
         }
@@ -137,5 +167,35 @@ impl App {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Phase, Switch, switched};
+
+    #[test]
+    fn keysweeper_switch_opens_but_never_closes() {
+        assert_eq!(switched(Phase::Setup, false, Switch::On), Some(true));
+        assert_eq!(
+            switched(Phase::Setup, true, Switch::On),
+            None,
+            "a running game is kept, not restarted"
+        );
+    }
+
+    #[test]
+    fn title_click_toggles() {
+        assert_eq!(switched(Phase::Setup, false, Switch::Toggle), Some(true));
+        assert_eq!(switched(Phase::Setup, true, Switch::Toggle), Some(false));
+    }
+
+    #[test]
+    fn nothing_changes_during_a_test() {
+        for running in [false, true] {
+            for switch in [Switch::On, Switch::Toggle] {
+                assert_eq!(switched(Phase::Testing, running, switch), None);
+            }
+        }
     }
 }

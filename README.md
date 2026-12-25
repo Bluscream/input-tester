@@ -83,7 +83,12 @@ found as a running SDK server, a systemd user unit `openrgb.service`, a Flatpak,
 apply), otherwise the program; launcher scripts are never run.
 
 `input-tester --version` and `--help` print and exit without opening the window; any other
-argument is refused the same way.
+argument is refused the same way. `--keysweeper` (any letter case) opens straight into
+KeySweeper.
+
+Only one Input Tester runs at a time. Starting it again brings the open window to the front
+and the new process exits; with `--keysweeper` the open window also switches to KeySweeper
+(not during a test, which keeps the keyboard).
 
 The log is rewritten on every start: `$XDG_STATE_HOME/input-tester/input-tester.log` (usually
 `~/.local/state/input-tester/input-tester.log`) on Linux, `%TEMP%\input-tester.log` on Windows.
