@@ -58,24 +58,29 @@
 
 ## 📥 Download
 
-Grab the latest build from **[Releases](https://github.com/Bluscream/input-tester/releases/latest)**.
-
-- **Windows 10/11:** `input-tester-windows-x64.exe` is a single portable executable. The
+- **Windows 10/11:** the newest Windows build is
+  **[v0.1.3](https://github.com/Bluscream/input-tester/releases/tag/v0.1.3)**:
+  `input-tester-windows-x64.exe` is a single portable executable. The
   [WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/) ships with
-  Windows 11.
-- **Linux (x64):** `input-tester-linux-x64.AppImage` runs on most distributions;
-  `input-tester_<version>_amd64.deb` is for Debian and Ubuntu; `input-tester-linux-x64` is the
-  bare binary (needs WebKitGTK 4.1 installed). Your user needs read access to `/dev/input`:
-  `sudo usermod -aG input $USER`, then log out and back in. Without it the app falls back to
-  reading keys from its own window only (no blocking, no device list). All three come from one
-  compile; the copies inside the AppImage and the .deb differ from the bare binary only by
-  Tauri's bundle-type marker (used by its updater, which this app does not use).
+  Windows 11. Later releases are Linux-only for now.
+- **Linux (x64):** from the **[latest release](https://github.com/Bluscream/input-tester/releases/latest)**.
+  `input-tester-linux-x64.AppImage` runs on most distributions; `input-tester_<version>_amd64.deb`
+  is for Debian and Ubuntu; `input-tester-linux-x64` is the bare binary (needs WebKitGTK 4.1
+  installed). All three need **glibc 2.39 or newer**: Debian 13, Ubuntu 24.04, Fedora 40 or
+  later (the AppImage bundles libraries but not glibc). Your user needs read access to
+  `/dev/input`: `sudo usermod -aG input $USER`, then log out and back in. Without it the app
+  falls back to reading keys from its own window only (no blocking, no device list). All
+  three come from one compile. The copy in the .deb differs from the bare binary only by
+  Tauri's bundle-type marker (used by its updater, which this app does not use); the copy in
+  the AppImage also gets a `RUNPATH` (`$ORIGIN/../lib`, from linuxdeploy's patchelf) so it
+  finds the libraries bundled next to it.
 
 For RGB feedback, run [OpenRGB](https://openrgb.org) with its SDK server enabled (default
 port 6742). If it is missing or stopped, the app offers to install or start it. On Linux it is
-found as a running SDK server, a Flatpak, a binary on `PATH`, or an AppImage whose name
-contains `openrgb` in `~/AppImages`, `~/Applications` or `~/.local/bin` (which **Start
-OpenRGB** then launches).
+found as a running SDK server, a systemd user unit `openrgb.service`, a Flatpak, a binary on
+`PATH`, or an AppImage whose name starts with `openrgb` in `~/AppImages`, `~/Applications` or
+`~/.local/bin`. **Start OpenRGB** starts the unit if there is one (so its own arguments
+apply), otherwise the program; launcher scripts are never run.
 
 The log is rewritten on every start: `$XDG_STATE_HOME/input-tester/input-tester.log` (usually
 `~/.local/state/input-tester/input-tester.log`) on Linux, `%TEMP%\input-tester.log` on Windows.
@@ -109,6 +114,10 @@ Set `RUST_LOG=debug` for more detail.
 >
 > On Linux, SIGTERM, SIGINT and SIGHUP quit like closing the window: the keyboard's own
 > lighting is restored first.
+>
+> Known limitation on Windows: when the session ends (log off, shut down) with the app still
+> open, the keyboard keeps the app's colours; Windows does not give a GUI app a shutdown
+> signal the app handles yet. Close the app first, or reapply the lighting in OpenRGB.
 
 ## 🔧 Building
 
