@@ -205,6 +205,7 @@ body[data-phase="testing"] .devices { display: none; }
 body.playing-game .legend, body.playing-game #unmapped { display: none; }
 #app-title { display: flex; align-items: center; gap: 8px; }
 .logo { width: 24px; height: 24px; }
+.logo.bomb { font-size: 20px; line-height: 24px; text-align: center; }
 /* Toggle buttons fill with colour while on. */
 button.toggle[aria-pressed="true"] { background: #b45309; border-color: #b45309; color: #fff; }
 .game-status button { margin-left: 12px; padding: 2px 10px; font-size: 12px; vertical-align: middle; }

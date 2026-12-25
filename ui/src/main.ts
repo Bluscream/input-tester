@@ -512,16 +512,11 @@ function renderSweeperLook(on: boolean): void {
   sweeperLook = on;
   el("app-name").textContent = on ? "KeySweeper" : "Input Tester";
   document.title = on ? "KeySweeper" : "Input Tester";
-  const logo = el<HTMLImageElement>("app-logo");
-  if (!on) logo.src = "logo.png";
+  // The bomb is text, not an image: the CSP only allows images from the app itself.
+  el("app-logo").hidden = on;
+  el("app-bomb").hidden = !on;
   const icon = on ? bombPng() : Promise.resolve(null);
-  icon
-    .then((png) => {
-      // The same bomb as the window icon.
-      if (png) logo.src = URL.createObjectURL(new Blob([new Uint8Array(png)], { type: "image/png" }));
-      return invoke("set_game_window", { icon: png });
-    })
-    .catch(console.error);
+  icon.then((png) => invoke("set_game_window", { icon: png })).catch(console.error);
 }
 
 function renderGame(g: GameView | null): void {
