@@ -61,10 +61,89 @@ fn plans() -> Vec<InstallPlan> {
 /// Folders searched for an `OpenRGB` `AppImage`, relative to the home directory.
 const APPIMAGE_DIRS: [&str; 3] = ["AppImages", "Applications", ".local/bin"];
 
-/// `OpenRGB-x86_64.AppImage`, `openrgb.appimage_0.appimage`, …
+/// `OpenRGB-x86_64.AppImage`, `openrgb-mk104.appimage`, …: starts with "openrgb", any case.
 fn is_openrgb_appimage(name: &OsStr) -> bool {
     let name = name.to_string_lossy().to_ascii_lowercase();
-    name.contains("openrgb") && name.ends_with(".appimage")
+    name.starts_with("openrgb") && name.ends_with(".appimage")
+}
+
+/// A change to a child's environment.
+#[derive(Debug, PartialEq, Eq)]
+enum EnvFix {
+    Remove(String),
+    Set(String, String),
+}
+
+/// Variables an `AppImage`'s `AppRun` sets for the app (library and plugin paths, GTK and
+/// `GStreamer` module locations) that would break another program started from it.
+const APPIMAGE_VARS: [&str; 14] = [
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PERLLIB",
+    "PERL5LIB",
+    "QT_PLUGIN_PATH",
+    "QML2_IMPORT_PATH",
+    "GSETTINGS_SCHEMA_DIR",
+    "GI_TYPELIB_PATH",
+    "APPDIR",
+    "APPIMAGE",
+    "ARGV0",
+    "OWD",
+];
+const APPIMAGE_PREFIXES: [&str; 4] = ["GTK_", "GIO_", "GST_", "GDK_PIXBUF_"];
+/// Search paths the `AppRun` prepends `$APPDIR` entries to.
+const APPIMAGE_LISTS: [&str; 2] = ["PATH", "XDG_DATA_DIRS"];
+/// Where some `AppRun` scripts keep a variable's value from before the `AppImage` started.
+const ORIGINAL_PREFIX: &str = "APPIMAGE_ORIGINAL_";
+
+/// How to undo the `AppImage` environment for a child process: nothing unless this process
+/// runs from an `AppImage` (`APPDIR` or `APPIMAGE` set). Variables are put back to their saved
+/// original where the `AppRun` kept one, else removed; search paths lose their `$APPDIR` entries.
+fn appimage_env_fixes(vars: &[(String, String)]) -> Vec<EnvFix> {
+    let get = |name: &str| {
+        vars.iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    if get("APPDIR").is_none() && get("APPIMAGE").is_none() {
+        return Vec::new();
+    }
+    let appdir = get("APPDIR").filter(|d| !d.is_empty());
+    let original = |name: &str| get(&format!("{ORIGINAL_PREFIX}{name}")).map(str::to_owned);
+    let mut fixes = Vec::new();
+    for (name, value) in vars {
+        if name.starts_with(ORIGINAL_PREFIX) {
+            continue;
+        }
+        let set_by_apprun = APPIMAGE_VARS.contains(&name.as_str())
+            || APPIMAGE_PREFIXES.iter().any(|p| name.starts_with(p));
+        if set_by_apprun {
+            fixes.push(original(name).map_or_else(
+                || EnvFix::Remove(name.clone()),
+                |v| EnvFix::Set(name.clone(), v),
+            ));
+        } else if APPIMAGE_LISTS.contains(&name.as_str()) {
+            if let Some(v) = original(name) {
+                fixes.push(EnvFix::Set(name.clone(), v));
+                continue;
+            }
+            let Some(appdir) = appdir else { continue };
+            let kept: Vec<&str> = value
+                .split(':')
+                .filter(|entry| !entry.starts_with(appdir))
+                .collect();
+            if kept.len() != value.split(':').count() {
+                fixes.push(if kept.is_empty() {
+                    EnvFix::Remove(name.clone())
+                } else {
+                    EnvFix::Set(name.clone(), kept.join(":"))
+                });
+            }
+        }
+    }
+    fixes
 }
 
 /// The first executable `OpenRGB` `AppImage` in `dirs`, by file name order.
@@ -176,6 +255,16 @@ pub fn start(addr: SocketAddr) -> Result<(), String> {
     // A fixed program and one fixed argument: nothing passes through a shell.
     let mut cmd = launch_command().ok_or("OpenRGB was not found")?;
     cmd.arg("--server");
+    // From our own AppImage, OpenRGB must not inherit its library and plugin paths.
+    let vars: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    for fix in appimage_env_fixes(&vars) {
+        match fix {
+            EnvFix::Remove(name) => cmd.env_remove(name),
+            EnvFix::Set(name, value) => cmd.env(name, value),
+        };
+    }
     tracing::info!(program = ?cmd.get_program(), "starting OpenRGB");
     cmd.spawn()
         .map_err(|e| format!("could not start OpenRGB: {e}"))?;
@@ -199,6 +288,7 @@ mod tests {
     #[test]
     fn appimage_names() {
         for name in [
+            "openrgb-mk104.appimage",
             "OpenRGB-x86_64.AppImage",
             "openrgb.appimage_0.appimage",
             "OpenRGB_0.9_x86_64_b5f46e3.AppImage",
@@ -210,6 +300,7 @@ mod tests {
             "openrgb.zip",
             "Other.AppImage",
             "OpenRGB.AppImage.part",
+            "not-openrgb.AppImage",
         ] {
             assert!(!is_openrgb_appimage(OsStr::new(name)), "{name}");
         }
@@ -235,5 +326,65 @@ mod tests {
         std::fs::remove_dir_all(&root)?;
         assert_eq!(found, Some(apps.join("openrgb-a.AppImage")));
         Ok(())
+    }
+
+    fn vars(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn env_untouched_outside_an_appimage() {
+        let env = vars(&[("LD_LIBRARY_PATH", "/opt/x"), ("GTK_THEME", "Breeze")]);
+        assert_eq!(appimage_env_fixes(&env), Vec::new());
+    }
+
+    #[test]
+    fn appimage_env_is_undone_for_the_child() {
+        let env = vars(&[
+            ("APPDIR", "/tmp/.mount_inputX"),
+            ("APPIMAGE", "/home/u/AppImages/input-tester.appimage"),
+            ("GTK_PATH", "/tmp/.mount_inputX//usr/lib/gtk-3.0"),
+            (
+                "GDK_PIXBUF_MODULE_FILE",
+                "/tmp/.mount_inputX//usr/lib/loaders.cache",
+            ),
+            ("GIO_MODULE_DIR", "/tmp/.mount_inputX//usr/lib/gio/modules"),
+            ("LD_LIBRARY_PATH", "/tmp/.mount_inputX/usr/lib"),
+            ("APPIMAGE_ORIGINAL_LD_LIBRARY_PATH", "/opt/mine"),
+            (
+                "XDG_DATA_DIRS",
+                "/tmp/.mount_inputX/usr/share:/usr/share:/usr/local/share",
+            ),
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", "/home/u"),
+        ]);
+        let expect = [
+            EnvFix::Remove("APPDIR".into()),
+            EnvFix::Remove("APPIMAGE".into()),
+            EnvFix::Remove("GTK_PATH".into()),
+            EnvFix::Remove("GDK_PIXBUF_MODULE_FILE".into()),
+            EnvFix::Remove("GIO_MODULE_DIR".into()),
+            EnvFix::Set("LD_LIBRARY_PATH".into(), "/opt/mine".into()),
+            EnvFix::Set("XDG_DATA_DIRS".into(), "/usr/share:/usr/local/share".into()),
+        ];
+        assert_eq!(
+            appimage_env_fixes(&env),
+            expect,
+            "PATH and HOME are left alone"
+        );
+    }
+
+    #[test]
+    fn a_search_path_of_only_appimage_entries_is_removed() {
+        let env = vars(&[("APPDIR", "/a"), ("XDG_DATA_DIRS", "/a/usr/share")]);
+        assert_eq!(
+            appimage_env_fixes(&env),
+            [
+                EnvFix::Remove("APPDIR".into()),
+                EnvFix::Remove("XDG_DATA_DIRS".into())
+            ]
+        );
     }
 }
