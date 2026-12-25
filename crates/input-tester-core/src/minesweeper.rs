@@ -322,14 +322,10 @@ impl Minesweeper {
         )
     }
 
-    /// The colour of a key at `now` (`None` for keys outside the field), always at full
-    /// brightness (brightest channel 255); opened empty keys are off.
+    /// The colour of a key at `now` (`None` for keys outside the field). Steady colours are
+    /// at full brightness; pulses and fades animate between them.
     #[must_use]
     pub fn color(&self, code: KeyCode, now: Instant) -> Option<Rgb> {
-        self.raw_color(code, now).map(full_brightness)
-    }
-
-    fn raw_color(&self, code: KeyCode, now: Instant) -> Option<Rgb> {
         let i = self.index(code)?;
         let c = &self.cells[i];
         if let Some(end) = self.ended_at {
@@ -355,7 +351,7 @@ impl Minesweeper {
         if now < at {
             return Some(HIDDEN); // the ripple has not reached it yet
         }
-        let settled = number_color(c.adjacent);
+        let settled = full_brightness(number_color(c.adjacent));
         let k = (now.duration_since(at).as_secs_f32() / FLASH.as_secs_f32()).min(1.0);
         Some(Rgb::WHITE.lerp(settled, k))
     }
@@ -669,23 +665,33 @@ mod tests {
     }
 
     #[test]
-    fn every_lit_key_is_at_full_brightness() {
+    fn steady_colours_are_at_full_brightness_and_fades_still_animate() {
         let map = LedMapping::resolve(&koorui_mk104(), Layout::Auto);
         let codes: Vec<KeyCode> = map.keys.iter().map(|k| k.code).collect();
         let start = Instant::now();
+        let max = |rgb: Rgb| rgb.r.max(rgb.g).max(rgb.b);
+        let mut saw_fade = false;
         for seed in 1..40 {
             let mut g = Game::new(&map.keys, seed);
             for (n, &code) in codes.iter().enumerate().take(30) {
-                let now = start + Duration::from_millis(137 * n as u64);
-                g.press(code, n % 5 == 0, now);
+                let now = start + Duration::from_secs(10 * n as u64);
+                g.press(code, false, now);
+                if g.state() != GameState::Playing {
+                    break;
+                }
                 for &c in &codes {
-                    if let Some(rgb) = g.color(c, now + Duration::from_millis(50)) {
-                        let max = rgb.r.max(rgb.g).max(rgb.b);
-                        assert!(max == 0 || max == 255, "{c:?} {rgb:?} seed {seed}");
+                    // Long after the reveal flash: hidden, number and empty keys are steady.
+                    if let Some(rgb) = g.color(c, now + Duration::from_secs(5)) {
+                        assert!(matches!(max(rgb), 0 | 255), "{c:?} {rgb:?} seed {seed}");
+                    }
+                    // Mid-flash: the fade passes through in-between values.
+                    if let Some(rgb) = g.color(c, now + FLASH / 2) {
+                        saw_fade |= !matches!(max(rgb), 0 | 255);
                     }
                 }
             }
         }
+        assert!(saw_fade, "reveal flashes no longer fade");
         assert_eq!(full_brightness(Rgb::new(0, 105, 30)), Rgb::new(0, 255, 72));
     }
 
