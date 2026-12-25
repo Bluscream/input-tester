@@ -5,12 +5,26 @@ use input_tester_core::Rgb;
 use input_tester_core::device::usb_ids;
 use openrgb2::{Color, Controller, ControllerModeKind, DeviceType, OpenRgbClient};
 use serde::Serialize;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 const CLIENT_NAME: &str = "input-tester";
-/// Highest SDK protocol `openrgb2` 0.4 speaks; it negotiates down to the server's version.
-/// (The crate's own constant is not exported.)
-const PROTOCOL_VERSION: u32 = 6;
+/// SDK protocol requested (the server negotiates down if older). Deliberately 5, not 6:
+/// with 6, `openrgb2` waits for an acknowledgement after every LED update under a 1 s
+/// timeout, subscribes to pushed log/profile/plugin traffic, and a timeout firing mid-packet
+/// leaves the stream desynchronised (`expected OpenRGB magic value`). Version 5 LED updates
+/// are write-only, and nothing this app needs is missing from it.
+const PROTOCOL_VERSION: u32 = 5;
+
+/// Reconnect delays after a lost connection; the last one repeats.
+const BACKOFF: [Duration; 6] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(30),
+];
 
 pub enum Command {
     /// (Re)connect and pick a keyboard; `None` device picks the first keyboard.
@@ -69,11 +83,39 @@ struct Saved {
     mode: String,
 }
 
+/// When to reconnect after an error, and how many retries have failed in a row.
+struct Retry {
+    failures: usize,
+    at: tokio::time::Instant,
+}
+
 pub fn spawn(report: impl Fn(Report) + Send + Sync + 'static) -> mpsc::UnboundedSender<Command> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
     tauri::async_runtime::spawn(async move {
         let mut conn: Option<Connection> = None;
-        while let Some(mut cmd) = rx.recv().await {
+        // The last Connect, kept while lighting is wanted (cleared by Disconnect/End).
+        let mut target: Option<(String, u16, Option<String>)> = None;
+        let mut retry: Option<Retry> = None;
+        // The keyboard's own lighting from the first take-over, kept across reconnects.
+        let mut stash: Option<Saved> = None;
+        loop {
+            let mut cmd = if let Some(r) = retry.as_ref() {
+                tokio::select! {
+                    next = rx.recv() => match next { Some(c) => c, None => break },
+                    () = tokio::time::sleep_until(r.at) => {
+                        let r = retry.take().map_or(0, |r| r.failures);
+                        tracing::info!(attempt = r + 1, "openrgb: reconnecting");
+                        let Some((host, port, device)) = target.clone() else { continue };
+                        retry = attempt(Command::Connect { host, port, device }, &mut conn, &mut stash, &report, r).await;
+                        continue;
+                    }
+                }
+            } else {
+                match rx.recv().await {
+                    Some(c) => c,
+                    None => break,
+                }
+            };
             // Only the newest colour frame matters; skip frames already superseded.
             while matches!(cmd, Command::Apply(_)) {
                 match rx.try_recv() {
@@ -81,20 +123,66 @@ pub fn spawn(report: impl Fn(Report) + Send + Sync + 'static) -> mpsc::Unbounded
                     Err(_) => break,
                 }
             }
-            if let Err(e) = handle(cmd, &mut conn, &report).await {
-                tracing::warn!("openrgb: {e:#}");
-                report(Report::Status(DeviceStatus::Error {
-                    message: format!("{e:#}"),
-                }));
+            match &cmd {
+                Command::Connect { host, port, device } => {
+                    target = Some((host.clone(), *port, device.clone()));
+                    retry = None;
+                    // A deliberate (re)connect starts over; the stash only bridges retries.
+                    stash = None;
+                }
+                Command::Disconnect | Command::End { .. } => {
+                    target = None;
+                    retry = None;
+                    // Nothing to restore through anymore once the connection is gone.
+                    if conn.is_none() {
+                        stash = None;
+                    }
+                }
+                // While waiting to reconnect there is nothing to apply to.
+                Command::Apply(_) if retry.is_some() => continue,
+                Command::Apply(_) => {}
+            }
+            let wanted = target.is_some();
+            if let Some(r) = attempt(cmd, &mut conn, &mut stash, &report, 0).await
+                && wanted
+            {
+                retry = Some(r);
             }
         }
     });
     tx
 }
 
+/// Runs one command. On failure drops the connection, reports the error, and returns the
+/// next retry (`failures` counts earlier failed reconnects, for the backoff).
+async fn attempt(
+    cmd: Command,
+    conn: &mut Option<Connection>,
+    stash: &mut Option<Saved>,
+    report: &impl Fn(Report),
+    failures: usize,
+) -> Option<Retry> {
+    let e = handle(cmd, conn, stash, report).await.err()?;
+    // After any protocol error the stream may be out of sync: never reuse it. Keep the
+    // original lighting, so the reconnect does not save the app's own colours as "original".
+    if let Some(saved) = conn.take().and_then(|c| c.saved) {
+        *stash = Some(saved);
+    }
+    let delay = BACKOFF[failures.min(BACKOFF.len() - 1)];
+    tracing::warn!("openrgb: {e:#}; retrying in {}s", delay.as_secs());
+    report(Report::Status(DeviceStatus::Error {
+        message: format!("{e:#} (reconnecting automatically)"),
+    }));
+    Some(Retry {
+        failures: failures + 1,
+        at: tokio::time::Instant::now() + delay,
+    })
+}
+
 async fn handle(
     cmd: Command,
     conn: &mut Option<Connection>,
+    stash: &mut Option<Saved>,
     report: &impl Fn(Report),
 ) -> Result<()> {
     match cmd {
@@ -109,6 +197,10 @@ async fn handle(
             report(Report::Names(names));
             report_device(&c, report);
             take_over(&mut c).await?;
+            // Reconnecting after an error: the real original state is the stashed one.
+            if let Some(original) = stash.take() {
+                c.saved = Some(original);
+            }
             report_connected(&c, report);
             *conn = Some(c);
         }

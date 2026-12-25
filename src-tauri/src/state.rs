@@ -493,7 +493,14 @@ impl App {
         {
             let mut inner = self.lock();
             match report {
-                Report::Status(status) => inner.device = status,
+                Report::Status(status) => {
+                    let connected = matches!(status, DeviceStatus::Connected { .. });
+                    inner.device = status;
+                    // After a (re)connect the keyboard shows stale colours until told.
+                    if connected {
+                        self.push_lighting(&inner, Instant::now());
+                    }
+                }
                 Report::Names(names) => inner.devices.set_names(names),
                 Report::Device { led_names } => {
                     if led_names != inner.led_names && inner.phase == Phase::Testing {

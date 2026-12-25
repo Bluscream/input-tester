@@ -465,6 +465,9 @@ function renderSetup(s: Snapshot): void {
     return;
   }
   if (setupFor === s.device.message || setupFor === "done") return;
+  // Only a failed connection means OpenRGB may be missing or stopped; other errors (a
+  // dropped connection mid-session) are retried automatically by the backend.
+  if (!s.device.message.includes("connecting to OpenRGB at")) return;
   setupFor = s.device.message;
   invoke<SetupView>("openrgb_setup").then(showSetup).catch(console.error);
 }
