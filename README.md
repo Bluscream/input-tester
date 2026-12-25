@@ -135,6 +135,10 @@ npx tauri build        # → target/release/input-tester(.exe)
 cargo test --workspace
 ```
 
+The Linux release assets (bare binary, AppImage, .deb and `SHA256SUMS`, all from one compile,
+with build paths remapped so the binaries carry no local paths) come from
+`scripts/build-linux-release.sh [out-dir]`.
+
 <details>
 <summary>Project layout</summary>
 
