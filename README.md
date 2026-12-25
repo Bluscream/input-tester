@@ -79,8 +79,11 @@ For RGB feedback, run [OpenRGB](https://openrgb.org) with its SDK server enabled
 port 6742). If it is missing or stopped, the app offers to install or start it. On Linux it is
 found as a running SDK server, a systemd user unit `openrgb.service`, a Flatpak, a binary on
 `PATH`, or an AppImage whose name starts with `openrgb` in `~/AppImages`, `~/Applications` or
-`~/.local/bin`. **Start OpenRGB** starts the unit if there is one (so its own arguments
+`~/.local/bin` (the most recently modified one, if there are several). **Start OpenRGB** starts the unit if there is one (so its own arguments
 apply), otherwise the program; launcher scripts are never run.
+
+`input-tester --version` and `--help` print and exit without opening the window; any other
+argument is refused the same way.
 
 The log is rewritten on every start: `$XDG_STATE_HOME/input-tester/input-tester.log` (usually
 `~/.local/state/input-tester/input-tester.log`) on Linux, `%TEMP%\input-tester.log` on Windows.

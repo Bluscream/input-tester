@@ -143,7 +143,49 @@ fn forces_exit(first: std::time::Instant, now: std::time::Instant) -> bool {
     now.saturating_duration_since(first) >= FORCE_AFTER
 }
 
+/// What the command line asks for. The app takes no arguments; anything else is answered
+/// without starting the GUI (or touching the log, settings or devices).
+#[derive(Debug, PartialEq, Eq)]
+enum Cli {
+    Run,
+    /// Print this to stdout and exit successfully.
+    Print(String),
+    /// Print this to stderr and exit with status 2.
+    Fail(String),
+}
+
+const USAGE: &str = "Usage: input-tester [--help | --version]\n\n\
+    Without arguments, starts Input Tester (a window; reads every input device).\n\
+    \x20 -h, --help     show this help and exit\n\
+    \x20 -V, --version  show the version and exit\n";
+
+fn cli(args: &[String]) -> Cli {
+    match args {
+        [] => Cli::Run,
+        [a] if a == "--help" || a == "-h" => Cli::Print(USAGE.to_owned()),
+        [a] if a == "--version" || a == "-V" => {
+            Cli::Print(format!("input-tester {}\n", env!("CARGO_PKG_VERSION")))
+        }
+        _ => Cli::Fail(format!(
+            "input-tester: unexpected arguments: {}\n\n{USAGE}",
+            args.join(" ")
+        )),
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match cli(&args) {
+        Cli::Run => {}
+        Cli::Print(text) => {
+            print!("{text}");
+            return Ok(());
+        }
+        Cli::Fail(text) => {
+            eprint!("{text}");
+            std::process::exit(2);
+        }
+    }
     // Release builds have no console, so the log also goes to a file (overwritten per start).
     let log_path = log_path();
     let log_file = std::fs::File::create(&log_path).ok();
@@ -245,6 +287,24 @@ mod tests {
             first + std::time::Duration::from_millis(300)
         ));
         assert!(forces_exit(first, first + FORCE_AFTER));
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn command_line() {
+        assert_eq!(cli(&[]), Cli::Run);
+        assert_eq!(
+            cli(&args(&["--version"])),
+            Cli::Print(format!("input-tester {}\n", env!("CARGO_PKG_VERSION")))
+        );
+        assert_eq!(cli(&args(&["-V"])), cli(&args(&["--version"])));
+        assert!(matches!(cli(&args(&["--help"])), Cli::Print(t) if t.starts_with("Usage:")));
+        assert!(matches!(cli(&args(&["-h"])), Cli::Print(_)));
+        assert!(matches!(cli(&args(&["--verbose"])), Cli::Fail(t) if t.contains("--verbose")));
+        assert!(matches!(cli(&args(&["--version", "x"])), Cli::Fail(_)));
     }
 
     #[test]
