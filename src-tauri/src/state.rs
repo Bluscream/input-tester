@@ -39,9 +39,10 @@ mod game;
 // reason.
 #[path = "quit.rs"]
 mod quit;
-// `--test`: starting the guided test once `OpenRGB` has settled; same reason.
-#[path = "test_start.rs"]
-mod test_start;
+// Command-line actions that wait for the app to settle (`--test`, `--device`) or end things
+// (`--stop`); same reason.
+#[path = "launch.rs"]
+mod launch;
 
 /// Frame interval while keys fade (~30 fps; also caps the `OpenRGB` update rate).
 const FADE_FRAME: Duration = Duration::from_millis(33);
@@ -97,6 +98,8 @@ pub struct App {
     quitting: AtomicBool,
     /// A batched snapshot emit is scheduled (device input can arrive at 1000 Hz).
     emit_pending: AtomicBool,
+    /// `--no-openrgb`: no lighting this run, whatever the settings say (they are not changed).
+    no_openrgb: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -140,7 +143,12 @@ pub struct Snapshot {
 }
 
 impl App {
-    pub fn new(handle: AppHandle, settings_path: PathBuf, settings: Settings) -> Arc<Self> {
+    pub fn new(
+        handle: AppHandle,
+        settings_path: PathBuf,
+        settings: Settings,
+        no_openrgb: bool,
+    ) -> Arc<Self> {
         let app = Arc::new_cyclic(|me: &Weak<Self>| {
             let weak = me.clone();
             let lighting = lighting::spawn(move |report| {
@@ -175,6 +183,7 @@ impl App {
                 animating: AtomicBool::new(false),
                 quitting: AtomicBool::new(false),
                 emit_pending: AtomicBool::new(false),
+                no_openrgb,
             }
         });
         {
@@ -197,9 +206,14 @@ impl App {
         }
     }
 
+    /// Whether the app drives the lighting: the setting, unless `--no-openrgb` overrides it.
+    fn lighting_wanted(&self, settings: &Settings) -> bool {
+        settings.lighting.enabled && !self.no_openrgb
+    }
+
     fn connect_lighting(&self, settings: &Settings) {
         let l = &settings.lighting;
-        if l.enabled {
+        if self.lighting_wanted(settings) {
             self.send(Command::Connect {
                 host: l.host.clone(),
                 port: l.port,

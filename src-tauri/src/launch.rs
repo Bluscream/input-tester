@@ -1,9 +1,10 @@
-//! `--test`: starts the guided test from the command line. A child module of `state`, so it
-//! reads the app's private state directly.
+//! Command-line actions on the app (`--test`, `--device`, `--stop`). A child module of
+//! `state`, so it reads the app's private state directly.
 //!
 //! Right after launch `OpenRGB` is still connecting, and a test is refused then (the arriving
-//! device map would wipe its progress). So the start waits until the lighting has settled, for
-//! at most [`READY_WAIT`], and tries again if it is refused anyway.
+//! device map would wipe its progress). So `--test` waits until the lighting has settled, for
+//! at most [`READY_WAIT`], and tries again if it is refused anyway. Devices are listed by a
+//! background monitor, so `--device` waits up to [`DEVICE_WAIT`] for its device to appear.
 
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -16,7 +17,9 @@ use super::{App, Phase};
 
 /// How long `--test` waits for `OpenRGB` before trying to start regardless.
 const READY_WAIT: Duration = Duration::from_secs(15);
-/// How often it looks again meanwhile.
+/// How long `--device` waits for its device to be listed.
+const DEVICE_WAIT: Duration = Duration::from_secs(10);
+/// How often they look again meanwhile.
 const POLL: Duration = Duration::from_millis(100);
 
 /// Whether a test started now keeps its progress: with lighting on, not before the first
@@ -51,7 +54,7 @@ impl App {
                     (
                         inner.phase == Phase::Testing,
                         ready(
-                            inner.settings.lighting.enabled,
+                            app.lighting_wanted(&inner.settings),
                             &inner.device,
                             !inner.led_names.is_empty(),
                         ),
@@ -84,6 +87,38 @@ impl App {
                 tokio::time::sleep(POLL).await;
             }
         });
+    }
+
+    /// Selects the device `id` as soon as it is listed (`--device`); setup screen only.
+    pub fn select_device_when_listed(self: &Arc<Self>, id: String) {
+        let weak = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            let deadline = tokio::time::Instant::now() + DEVICE_WAIT;
+            loop {
+                let Some(app) = weak.upgrade() else { return };
+                let selected = {
+                    let mut inner = app.lock();
+                    inner.phase == Phase::Setup && inner.devices.select(&id)
+                };
+                if selected {
+                    tracing::info!(id, "--device: selected");
+                    app.emit();
+                    return;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(id, "--device: no such device listed; nothing selected");
+                    return;
+                }
+                drop(app);
+                tokio::time::sleep(POLL).await;
+            }
+        });
+    }
+
+    /// Ends the test or the game, whichever is running (`--stop`).
+    pub fn stop_all(&self) {
+        self.stop_test();
+        self.stop_game();
     }
 }
 

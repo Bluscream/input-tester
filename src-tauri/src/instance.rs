@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Manager, Wry, plugin::TauriPlugin};
 
-use crate::cli::{self, Mode};
+use crate::cli::{self, Launch, Mode};
 use crate::state::App;
 
 /// The plugin; register it before any other so a second start exits before doing anything.
@@ -13,24 +13,51 @@ pub fn plugin() -> TauriPlugin<Wry> {
     tauri_plugin_single_instance::init(|app, argv, _cwd| on_second_start(app, &argv))
 }
 
-/// Puts the app in the view the command line asked for (at launch, or from a second start).
-/// `Normal` leaves the current view as it is.
-pub fn apply(state: &Arc<App>, mode: Mode) {
-    match mode {
+/// Registered right after [`plugin`]: plugins run before the window is created, so `--stop`
+/// and `--quit` with no Input Tester open exit here without showing a window.
+pub fn nothing_to_stop(mode: Mode) -> TauriPlugin<Wry> {
+    tauri::plugin::Builder::new("nothing-to-stop")
+        .setup(move |_app, _api| {
+            if mode.needs_running() {
+                let text = "input-tester: no Input Tester is open\n";
+                eprint!("{text}");
+                std::process::exit(1);
+            }
+            Ok(())
+        })
+        .build()
+}
+
+/// Does what the command line asked for (at launch, or from a second start). `Normal`
+/// leaves the current view as it is.
+pub fn apply(state: &Arc<App>, launch: &Launch) {
+    match launch.mode {
         Mode::Normal => {}
-        Mode::KeySweeper(field) => state.open_game(field),
+        Mode::KeySweeper(start) => state.open_game(start),
         Mode::Test => state.start_test_when_ready(),
+        Mode::Stop => state.stop_all(),
+        Mode::Quit => state.quit(),
+    }
+    if let Some(id) = &launch.device
+        && launch.mode != Mode::Quit
+    {
+        state.select_device_when_listed(id.clone());
     }
 }
 
 /// Runs in the open instance when Input Tester is started again.
 fn on_second_start(app: &AppHandle, argv: &[String]) {
-    let mode = cli::second_start(argv);
-    tracing::info!(?mode, ?argv, "started again: handled by this window");
+    let launch = cli::second_start(argv);
+    tracing::info!(?launch, ?argv, "started again: handled by this window");
+    if launch.startup != cli::Startup::default() {
+        tracing::info!("started again: startup options only apply when the window opens");
+    }
     // To the front first: a test then takes the window over from there.
-    bring_to_front(app);
+    if launch.takes_focus() {
+        bring_to_front(app);
+    }
     if let Some(state) = app.try_state::<Arc<App>>() {
-        apply(&state, mode);
+        apply(&state, &launch);
     }
 }
 

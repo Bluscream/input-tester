@@ -185,8 +185,8 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `--help`, `--version` and refused arguments return here, before the single-instance
     // check, so they never reach an Input Tester that is already open.
-    let mode = match cli::parse(&args) {
-        Cli::Run(mode) => mode,
+    let launch = match cli::parse(&args) {
+        Cli::Run(launch) => launch,
         Cli::Print(text) => {
             print!("{text}");
             // No console on Windows (GUI subsystem): show it instead.
@@ -207,11 +207,16 @@ fn main() -> anyhow::Result<()> {
     {
         use tracing_subscriber::fmt::writer::MakeWriterExt;
         let writer = log_file.clone();
+        // `--log-level` (already checked by the parser), else `RUST_LOG`, else info.
+        let filter = launch
+            .startup
+            .log_level
+            .as_deref()
+            .and_then(|f| tracing_subscriber::EnvFilter::try_new(f).ok())
+            .or_else(|| tracing_subscriber::EnvFilter::try_from_default_env().ok())
+            .unwrap_or_else(|| "info".into());
         tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "info".into()),
-            )
+            .with_env_filter(filter)
             .with_ansi(false)
             .with_writer(std::io::stderr.and(move || writer.clone()))
             .init();
@@ -222,21 +227,43 @@ fn main() -> anyhow::Result<()> {
     let app = tauri::Builder::default()
         // First, so a second start hands over its arguments and exits before anything else.
         .plugin(instance::plugin())
+        .plugin(instance::nothing_to_stop(launch.mode))
         // tao registers raw keyboard input for "device events" by default. With raw keyboard
         // input registered, the process's own low-level keyboard hook received no keys while
         // its window was in front, breaking blocking and the exit combos. The app does not
         // use device events, so turn them off.
         .device_event_filter(tauri::DeviceEventFilter::Always)
+        // `--minimized`: once the page has loaded (minimizing in `setup` comes before the
+        // window is first shown, which undoes it); later reloads leave the window alone.
+        .on_page_load({
+            let pending = std::sync::atomic::AtomicBool::new(launch.startup.minimized);
+            move |webview, payload| {
+                use std::sync::atomic::Ordering;
+                if payload.event() == tauri::webview::PageLoadEvent::Finished
+                    && pending.swap(false, Ordering::SeqCst)
+                    && let Err(e) = webview.window().minimize()
+                {
+                    tracing::warn!("--minimized: {e}");
+                }
+            }
+        })
         .setup(move |app| {
             // Plugins have run: this is the only instance.
             log_file.open();
-            let dir = app.path().app_config_dir()?;
+            let startup = &launch.startup;
+            let dir = match &startup.config_dir {
+                Some(dir) => std::path::absolute(dir)?,
+                None => app.path().app_config_dir()?,
+            };
             let path = dir.join("settings.json");
-            tracing::info!(settings = %path.display(), ?mode, "starting");
-            migrate_settings(&dir, &path);
+            tracing::info!(settings = %path.display(), ?launch, "starting");
+            // A folder of its own (`--config-dir`) starts fresh, not from the old name's.
+            if startup.config_dir.is_none() {
+                migrate_settings(&dir, &path);
+            }
             let settings = load_settings(&path);
-            let state = App::new(app.handle().clone(), path, settings);
-            instance::apply(&state, mode);
+            let state = App::new(app.handle().clone(), path, settings, startup.no_openrgb);
+            instance::apply(&state, &launch);
             app.manage(state);
             #[cfg(unix)]
             quit_on_signals(app.handle().clone());

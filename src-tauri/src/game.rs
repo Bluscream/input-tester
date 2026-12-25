@@ -7,15 +7,16 @@ use input_tester_core::KeyCode;
 use input_tester_core::minesweeper::{Field, Game, GameState, Hint};
 
 use super::{App, Inner, Phase};
+use crate::cli::GameStart;
 
 /// A request to switch the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Switch {
     /// The title click: on (fields offered) if off, off if on.
     Toggle,
-    /// `--keysweeper` / `--field`: on if off. A running game is kept, unless a field is asked
-    /// for and the game is not already on that field (then it starts over on it).
-    On(Option<Field>),
+    /// The command line: on if off. A running game is kept, unless a seed is given (a new
+    /// board asked for) or a field the game is not on (then it starts over on it).
+    On(GameStart),
 }
 
 /// What a switch does.
@@ -24,8 +25,20 @@ enum Change {
     /// Nothing.
     Keep,
     End,
-    /// A new game, on this field or with the fields offered.
-    New(Option<Field>),
+    /// A new game on this field (or with the fields offered), from this seed (or the clock).
+    New {
+        field: Option<Field>,
+        seed: Option<u64>,
+    },
+}
+
+impl Change {
+    fn new_game(start: GameStart) -> Self {
+        Self::New {
+            field: start.field,
+            seed: start.seed,
+        }
+    }
 }
 
 /// The game as a switch sees it.
@@ -55,11 +68,21 @@ fn switched(phase: Phase, running: Running, switch: Switch) -> Change {
     }
     match (switch, running) {
         (Switch::Toggle, Running::Choosing | Running::On(_)) => Change::End,
-        (Switch::Toggle, Running::No) => Change::New(None),
-        (Switch::On(None), Running::Choosing | Running::On(_)) => Change::Keep,
-        (Switch::On(Some(want)), Running::On(field)) if field == want => Change::Keep,
-        // Off, or a field asked for that the game is not on.
-        (Switch::On(want), _) => Change::New(want),
+        (Switch::Toggle, Running::No) => Change::New {
+            field: None,
+            seed: None,
+        },
+        (Switch::On(start), Running::No) => Change::new_game(start),
+        (Switch::On(start), _) if start.seed.is_some() => Change::new_game(start),
+        (Switch::On(GameStart { field: None, .. }), _) => Change::Keep,
+        (
+            Switch::On(GameStart {
+                field: Some(want), ..
+            }),
+            Running::On(field),
+        ) if field == want => Change::Keep,
+        // A field asked for that the game is not on.
+        (Switch::On(start), _) => Change::new_game(start),
     }
 }
 
@@ -69,33 +92,56 @@ impl App {
         self.switch_game(Switch::Toggle);
     }
 
-    /// Opens `KeySweeper` (`--keysweeper`, `--field`), on `field` if given; not during a test.
-    pub fn open_game(&self, field: Option<Field>) {
-        self.switch_game(Switch::On(field));
+    /// Opens `KeySweeper` from the command line (see [`Switch::On`]), paused if asked; not
+    /// during a test.
+    pub fn open_game(&self, start: GameStart) {
+        self.switch_game(Switch::On(start));
     }
 
     fn switch_game(&self, switch: Switch) {
         {
             let mut inner = self.lock();
-            match switched(inner.phase, Running::of(inner.game.as_ref()), switch) {
-                Change::Keep => return,
+            let change = switched(inner.phase, Running::of(inner.game.as_ref()), switch);
+            match change {
+                Change::Keep => {}
                 Change::End => Self::end_game(&mut inner),
-                Change::New(field) => {
+                Change::New { field, seed } => {
                     // The game does not lock the keyboard (the header's Lock toggle does): the
                     // hook observes every key anyway.
-                    inner.game = Some(match field {
-                        None => Self::new_game(&inner),
-                        Some(field) => {
-                            Game::with_field(&inner.session.mapping().keys, field, Self::seed())
+                    let seed_used = seed.unwrap_or_else(Self::seed);
+                    let game = {
+                        let keys = &inner.session.mapping().keys;
+                        match field {
+                            None => Game::new(keys, seed_used),
+                            Some(field) => Game::with_field(keys, field, seed_used),
                         }
-                    });
-                    tracing::info!(?field, "minesweeper on");
+                    };
+                    inner.game = Some(game);
+                    tracing::info!(?field, seed = seed_used, "minesweeper on");
                 }
+            }
+            let paused = matches!(switch, Switch::On(GameStart { paused: true, .. }))
+                && inner.phase == Phase::Setup
+                && Self::pause_game(&mut inner);
+            if change == Change::Keep && !paused {
+                return;
             }
             self.push_lighting(&inner, Instant::now());
         }
         self.animate();
         self.emit();
+    }
+
+    /// Pauses a game on a picked field (`--paused`). Returns whether that changed anything.
+    fn pause_game(inner: &mut Inner) -> bool {
+        match inner.game.as_mut() {
+            Some(game) if game.field().is_some() && !game.is_paused() => {
+                game.set_paused(true, Instant::now());
+                tracing::info!("minesweeper: started paused");
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Starts over (fields offered again), from the mouse; any time during a game.
@@ -213,18 +259,30 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{Change, Field, Phase, Running, Switch, switched};
+    use super::{Change, Field, GameStart, Phase, Running, Switch, switched};
 
     const SETUP: Phase = Phase::Setup;
     const CHOOSING: Running = Running::Choosing;
     const NONE: Running = Running::No;
 
+    fn on(field: Option<Field>, seed: Option<u64>) -> Switch {
+        Switch::On(GameStart {
+            field,
+            seed,
+            paused: false,
+        })
+    }
+
+    fn new(field: Option<Field>, seed: Option<u64>) -> Change {
+        Change::New { field, seed }
+    }
+
     #[test]
     fn keysweeper_switch_opens_but_never_closes() {
-        assert_eq!(switched(SETUP, NONE, Switch::On(None)), Change::New(None));
+        assert_eq!(switched(SETUP, NONE, on(None, None)), new(None, None));
         for running in [CHOOSING, Running::On(Field::Numpad)] {
             assert_eq!(
-                switched(SETUP, running, Switch::On(None)),
+                switched(SETUP, running, on(None, None)),
                 Change::Keep,
                 "a running game is kept, not restarted"
             );
@@ -233,19 +291,17 @@ mod tests {
 
     #[test]
     fn field_switch_starts_on_that_field() {
-        let numpad = Switch::On(Some(Field::Numpad));
-        assert_eq!(
-            switched(SETUP, NONE, numpad),
-            Change::New(Some(Field::Numpad))
-        );
+        let numpad = on(Some(Field::Numpad), None);
+        let want = new(Some(Field::Numpad), None);
+        assert_eq!(switched(SETUP, NONE, numpad), want);
         assert_eq!(
             switched(SETUP, CHOOSING, numpad),
-            Change::New(Some(Field::Numpad)),
+            want,
             "the offered fields give way to the asked one"
         );
         assert_eq!(
             switched(SETUP, Running::On(Field::Main), numpad),
-            Change::New(Some(Field::Numpad)),
+            want,
             "another field starts over on the asked one"
         );
         assert_eq!(
@@ -256,8 +312,35 @@ mod tests {
     }
 
     #[test]
+    fn a_seed_always_deals_a_new_board() {
+        for running in [NONE, CHOOSING, Running::On(Field::Full)] {
+            assert_eq!(
+                switched(SETUP, running, on(Some(Field::Full), Some(9))),
+                new(Some(Field::Full), Some(9))
+            );
+            assert_eq!(
+                switched(SETUP, running, on(None, Some(9))),
+                new(None, Some(9))
+            );
+        }
+    }
+
+    #[test]
+    fn paused_alone_does_not_restart() {
+        let paused = Switch::On(GameStart {
+            field: Some(Field::Main),
+            seed: None,
+            paused: true,
+        });
+        assert_eq!(
+            switched(SETUP, Running::On(Field::Main), paused),
+            Change::Keep
+        );
+    }
+
+    #[test]
     fn title_click_toggles() {
-        assert_eq!(switched(SETUP, NONE, Switch::Toggle), Change::New(None));
+        assert_eq!(switched(SETUP, NONE, Switch::Toggle), new(None, None));
         for running in [CHOOSING, Running::On(Field::Full)] {
             assert_eq!(switched(SETUP, running, Switch::Toggle), Change::End);
         }
@@ -267,8 +350,8 @@ mod tests {
     fn nothing_changes_during_a_test() {
         for running in [NONE, CHOOSING, Running::On(Field::Main)] {
             for switch in [
-                Switch::On(None),
-                Switch::On(Some(Field::Full)),
+                on(None, None),
+                on(Some(Field::Full), Some(1)),
                 Switch::Toggle,
             ] {
                 assert_eq!(switched(Phase::Testing, running, switch), Change::Keep);

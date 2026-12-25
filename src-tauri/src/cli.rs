@@ -1,28 +1,84 @@
 //! The command line: what a start asks for, and what a second start hands to the running one.
 
+use std::path::PathBuf;
+
 use input_tester_core::minesweeper::Field;
 
 /// What the command line asks for. Anything but a start is answered without starting the GUI
 /// (or touching the log, settings, devices or an Input Tester that is already open).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Cli {
-    /// Start in this view (or, with Input Tester already open, switch that window to it).
-    Run(Mode),
+    /// Start like this (or, with Input Tester already open, hand this to that window).
+    Run(Launch),
     /// Print this to stdout and exit successfully.
     Print(String),
     /// Print this to stderr and exit with status 2.
     Fail(String),
 }
 
-/// The view a start asks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A start's command line, parsed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Launch {
+    pub mode: Mode,
+    /// Select this device (`--device`), once it is listed.
+    pub device: Option<String>,
+    /// Options that only apply when this start opens the window itself.
+    pub startup: Startup,
+}
+
+impl Launch {
+    /// Whether a second start with this command line brings the open window to the front:
+    /// not to stop or quit it, and not with `--minimized`.
+    pub fn takes_focus(&self) -> bool {
+        !self.mode.needs_running() && !self.startup.minimized
+    }
+}
+
+/// What a start does to the view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
     /// The setup screen (a second start: just focus, the current view stays).
+    #[default]
     Normal,
-    /// `KeySweeper` (`--keysweeper`), on a given field (`--field`) or with the fields offered.
-    KeySweeper(Option<Field>),
+    /// `KeySweeper` (`--keysweeper`, `--field`, `--seed`, `--paused`).
+    KeySweeper(GameStart),
     /// The guided test of every device (`--test`).
     Test,
+    /// End the open window's test or game (`--stop`); with no window open, nothing to do.
+    Stop,
+    /// Quit the open window (`--quit`); with no window open, nothing to do.
+    Quit,
+}
+
+impl Mode {
+    /// `--stop` and `--quit` only talk to an open window; they never open one.
+    pub fn needs_running(self) -> bool {
+        matches!(self, Self::Stop | Self::Quit)
+    }
+}
+
+/// How `KeySweeper` starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GameStart {
+    /// On this field, or with the fields offered.
+    pub field: Option<Field>,
+    /// The mine layout of the first game; the clock picks one if `None`.
+    pub seed: Option<u64>,
+    /// Paused from the start (only with a field: the offered fields cannot pause).
+    pub paused: bool,
+}
+
+/// Options for the process that opens the window; a running one keeps its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Startup {
+    /// Settings folder instead of the per-user one (`--config-dir`), as given (may be relative).
+    pub config_dir: Option<PathBuf>,
+    /// No `OpenRGB` this run, whatever the settings say (`--no-openrgb`).
+    pub no_openrgb: bool,
+    /// Start minimized (`--minimized`); a second start with it does not take focus.
+    pub minimized: bool,
+    /// Log filter (`--log-level`), as `RUST_LOG` takes it; overrides `RUST_LOG`.
+    pub log_level: Option<String>,
 }
 
 /// The `--field` values.
@@ -47,6 +103,13 @@ impl From<FieldArg> for Field {
     }
 }
 
+/// Accepts what `RUST_LOG` accepts (`debug`, `input_tester=trace,info`, …).
+fn log_filter(value: &str) -> Result<String, String> {
+    tracing_subscriber::EnvFilter::try_new(value)
+        .map(|_| value.to_owned())
+        .map_err(|e| e.to_string())
+}
+
 /// Without arguments, starts Input Tester (a window; reads every input device).
 #[derive(Debug, clap::Parser)]
 #[command(
@@ -54,13 +117,21 @@ impl From<FieldArg> for Field {
     version,
     // Repeating a switch is harmless.
     args_override_self = true,
-    after_help = "Starting it again while it is open brings the open window to the front; \
-                  --keysweeper, --field and --test also switch that window."
+    after_help = "Only one Input Tester runs at a time. Starting it again hands the command \
+                  line to the open window: it comes to the front (not with --minimized, --stop \
+                  or --quit) and applies --keysweeper, --field, --seed, --paused, --test, \
+                  --device, --stop and --quit. --config-dir, --no-openrgb, --minimized and \
+                  --log-level only apply to the start that opens the window."
+)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one field per command-line switch, as clap derives them"
 )]
 struct Args {
     // `help` rather than doc comments: the text is shown as is (no Markdown backticks).
     #[arg(
         long,
+        help_heading = "KeySweeper",
         help = "Open in KeySweeper (Minesweeper on the keyboard); with Input Tester already \
                 open, switch that window to it"
     )]
@@ -70,25 +141,111 @@ struct Args {
         value_enum,
         value_name = "FIELD",
         ignore_case = true,
+        help_heading = "KeySweeper",
         help = "Open KeySweeper straight on this field instead of offering them (implies \
                 --keysweeper)"
     )]
     field: Option<FieldArg>,
     #[arg(
         long,
-        conflicts_with_all = ["keysweeper", "field"],
+        value_name = "N",
+        help_heading = "KeySweeper",
+        help = "Mine layout of the first game: the same number gives the same board (implies \
+                --keysweeper; starts a new game in an open window)"
+    )]
+    seed: Option<u64>,
+    #[arg(
+        long,
+        requires = "field",
+        help_heading = "KeySweeper",
+        help = "Start the game paused, so keys go to other apps until Resume (needs --field)"
+    )]
+    paused: bool,
+    #[arg(
+        long,
+        conflicts_with_all = ["keysweeper", "field", "seed", "paused"],
         help = "Start the guided test of every device (once OpenRGB has connected)"
     )]
     test: bool,
+    #[arg(
+        long,
+        conflicts_with_all = ["keysweeper", "field", "seed", "paused", "test"],
+        help = "End the open window's test or game; exits with status 1 if none is open"
+    )]
+    stop: bool,
+    #[arg(
+        long,
+        conflicts_with_all = ["keysweeper", "field", "seed", "paused", "test", "stop"],
+        help = "Quit the open window the normal way (lighting restored); exits with status 1 \
+                if none is open"
+    )]
+    quit: bool,
+    #[arg(
+        long,
+        value_name = "ID",
+        help = "Select this device once it is listed (an id as in the hidden list, e.g. \
+                usb:320f:505b)"
+    )]
+    device: Option<String>,
+    #[arg(
+        long,
+        value_name = "DIR",
+        help_heading = "Startup",
+        help = "Keep settings in this folder instead of the per-user one"
+    )]
+    config_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        help_heading = "Startup",
+        help = "Leave OpenRGB alone this run (the saved setting is kept)"
+    )]
+    no_openrgb: bool,
+    #[arg(
+        long,
+        help_heading = "Startup",
+        help = "Start with the window minimized"
+    )]
+    minimized: bool,
+    #[arg(
+        long,
+        value_name = "FILTER",
+        value_parser = log_filter,
+        help_heading = "Startup",
+        help = "Log detail: error, warn, info, debug, trace, or a RUST_LOG filter (overrides \
+                RUST_LOG)"
+    )]
+    log_level: Option<String>,
 }
 
 impl Args {
     fn mode(&self) -> Mode {
-        match (self.test, self.field) {
-            (true, _) => Mode::Test,
-            (false, Some(f)) => Mode::KeySweeper(Some(f.into())),
-            (false, None) if self.keysweeper => Mode::KeySweeper(None),
-            (false, None) => Mode::Normal,
+        if self.quit {
+            Mode::Quit
+        } else if self.stop {
+            Mode::Stop
+        } else if self.test {
+            Mode::Test
+        } else if self.keysweeper || self.field.is_some() || self.seed.is_some() {
+            Mode::KeySweeper(GameStart {
+                field: self.field.map(Field::from),
+                seed: self.seed,
+                paused: self.paused,
+            })
+        } else {
+            Mode::Normal
+        }
+    }
+
+    fn launch(self) -> Launch {
+        Launch {
+            mode: self.mode(),
+            device: self.device,
+            startup: Startup {
+                config_dir: self.config_dir,
+                no_openrgb: self.no_openrgb,
+                minimized: self.minimized,
+                log_level: self.log_level,
+            },
         }
     }
 }
@@ -100,7 +257,7 @@ pub fn parse(args: &[String]) -> Cli {
     match Args::try_parse_from(
         std::iter::once("input-tester").chain(args.iter().map(String::as_str)),
     ) {
-        Ok(a) => Cli::Run(a.mode()),
+        Ok(a) => Cli::Run(a.launch()),
         // `render` gives plain text (no colour codes): it may end up in a message box.
         Err(e) if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) => {
             Cli::Print(e.render().to_string())
@@ -109,207 +266,15 @@ pub fn parse(args: &[String]) -> Cli {
     }
 }
 
-/// Reads the second start's command line (`argv`, program name first): the view the open
-/// window switches to. A command line the app refuses (or prints for) changes nothing.
-pub fn second_start(argv: &[String]) -> Mode {
+/// Reads the second start's command line (`argv`, program name first): what the open window
+/// does. A command line the app refuses (or prints for) only brings it to the front.
+pub fn second_start(argv: &[String]) -> Launch {
     match parse(argv.get(1..).unwrap_or_default()) {
-        Cli::Run(mode) => mode,
-        Cli::Print(_) | Cli::Fail(_) => Mode::Normal,
+        Cli::Run(launch) => launch,
+        Cli::Print(_) | Cli::Fail(_) => Launch::default(),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|a| (*a).to_owned()).collect()
-    }
-
-    fn mode(list: &[&str]) -> Option<Mode> {
-        match parse(&args(list)) {
-            Cli::Run(m) => Some(m),
-            _ => None,
-        }
-    }
-
-    fn fails(list: &[&str]) -> bool {
-        matches!(parse(&args(list)), Cli::Fail(t) if t.starts_with("error:"))
-    }
-
-    #[test]
-    fn help_and_version() {
-        assert_eq!(mode(&[]), Some(Mode::Normal));
-        assert_eq!(
-            parse(&args(&["--version"])),
-            Cli::Print(format!("input-tester {}\n", env!("CARGO_PKG_VERSION")))
-        );
-        assert_eq!(parse(&args(&["-V"])), parse(&args(&["--version"])));
-        assert!(
-            matches!(parse(&args(&["--help"])), Cli::Print(t) if t.contains("Usage: input-tester"))
-        );
-        assert!(matches!(parse(&args(&["-h"])), Cli::Print(_)));
-    }
-
-    #[test]
-    fn help_lists_every_option_and_field() {
-        let Cli::Print(help) = parse(&args(&["--help"])) else {
-            panic!("--help prints");
-        };
-        for word in [
-            "--keysweeper",
-            "--field",
-            "--test",
-            "letters",
-            "numpad",
-            "full",
-        ] {
-            assert!(help.contains(word), "{word} missing from:\n{help}");
-        }
-    }
-
-    #[test]
-    fn help_with_other_switches_still_only_prints() {
-        // Printing never starts the app, so it never reaches an open instance either.
-        for list in [
-            &["--keysweeper", "--help"][..],
-            &["--version", "--keysweeper"],
-            &["--test", "--help"],
-            &["--field", "full", "--version"],
-        ] {
-            assert!(matches!(parse(&args(list)), Cli::Print(_)), "{list:?}");
-        }
-    }
-
-    #[test]
-    fn keysweeper() {
-        assert_eq!(mode(&["--keysweeper"]), Some(Mode::KeySweeper(None)));
-        assert_eq!(
-            mode(&["--keysweeper", "--keysweeper"]),
-            Some(Mode::KeySweeper(None)),
-            "repeating it is harmless"
-        );
-    }
-
-    #[test]
-    fn option_names_are_case_sensitive() {
-        for list in [&["--KeySweeper"][..], &["--TEST"], &["--Field", "full"]] {
-            assert!(fails(list), "{list:?}");
-        }
-    }
-
-    #[test]
-    fn field_values() {
-        for (value, field) in [
-            ("letters", Field::Main),
-            ("main", Field::Main),
-            ("numpad", Field::Numpad),
-            ("full", Field::Full),
-            ("NumPad", Field::Numpad),
-            ("FULL", Field::Full),
-        ] {
-            let want = Some(Mode::KeySweeper(Some(field)));
-            assert_eq!(mode(&["--field", value]), want, "--field {value}");
-            assert_eq!(
-                mode(&[&format!("--field={value}")]),
-                want,
-                "--field={value}"
-            );
-            assert_eq!(mode(&["--keysweeper", "--field", value]), want);
-        }
-        assert_eq!(
-            mode(&["--field", "numpad", "--field", "full"]),
-            Some(Mode::KeySweeper(Some(Field::Full))),
-            "the last one wins"
-        );
-    }
-
-    #[test]
-    fn bad_field_values_fail() {
-        for list in [
-            &["--field"][..],
-            &["--field", "arrows"],
-            &["--field="],
-            &["--field", "letters,numpad"],
-        ] {
-            assert!(fails(list), "{list:?}");
-        }
-    }
-
-    #[test]
-    fn test_switch() {
-        assert_eq!(mode(&["--test"]), Some(Mode::Test));
-        assert!(
-            fails(&["--test", "--keysweeper"]),
-            "a test and a game at once"
-        );
-        assert!(fails(&["--field", "full", "--test"]));
-    }
-
-    #[test]
-    fn single_dash_forms_are_unknown() {
-        // clap reads `-keysweeper` as short flags (`-k`, …), none of which exist.
-        for list in [
-            &["-keysweeper"][..],
-            &["-KeySweeper"],
-            &["-test"],
-            &["-field", "full"],
-            &["--keysweeper", "-keysweeper"],
-        ] {
-            assert!(fails(list), "{list:?}");
-        }
-    }
-
-    #[test]
-    fn unknown_arguments_fail() {
-        for list in [
-            &["--verbose"][..],
-            &["keysweeper"],
-            &["---keysweeper"],
-            &["--keysweeper=1"],
-            &["--key-sweeper"],
-            &["--keysweeper", "--verbose"],
-            &["--test=yes"],
-            &["-k"],
-            &["-v"],
-        ] {
-            assert!(fails(list), "{list:?}");
-        }
-        assert!(matches!(parse(&args(&["--verbose"])), Cli::Fail(t) if t.contains("--verbose")));
-    }
-
-    #[test]
-    fn second_start_switches_the_view() {
-        let exe = r"C:\x\input-tester.exe";
-        assert_eq!(
-            second_start(&args(&[exe, "--keysweeper"])),
-            Mode::KeySweeper(None)
-        );
-        assert_eq!(
-            second_start(&args(&[exe, "--field", "numpad"])),
-            Mode::KeySweeper(Some(Field::Numpad))
-        );
-        assert_eq!(second_start(&args(&[exe, "--test"])), Mode::Test);
-    }
-
-    #[test]
-    fn second_start_without_a_switch_only_focuses() {
-        assert_eq!(second_start(&args(&["input-tester"])), Mode::Normal);
-        assert_eq!(second_start(&[]), Mode::Normal, "no program name at all");
-        for refused in [
-            &["input-tester", "--verbose"][..],
-            &["input-tester", "-keysweeper"],
-            &["input-tester", "--keysweeper", "--bogus"],
-            &["input-tester", "--test", "--keysweeper"],
-            &["input-tester", "--field", "arrows"],
-            &["input-tester", "--help"],
-        ] {
-            assert_eq!(second_start(&args(refused)), Mode::Normal, "{refused:?}");
-        }
-    }
-
-    #[test]
-    fn program_name_is_not_an_argument() {
-        assert_eq!(second_start(&args(&["--test"])), Mode::Normal);
-    }
-}
+#[path = "cli_tests.rs"]
+mod tests;

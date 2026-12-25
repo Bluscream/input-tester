@@ -88,16 +88,32 @@ Command line:
 | :--- | :--- |
 | `--keysweeper` | Opens straight into KeySweeper, with the fields offered |
 | `--field letters\|numpad\|full` | Opens KeySweeper on that field (`letters`: number row to bottom letter row); implies `--keysweeper` |
-| `--test` | Starts the guided test of every device, once OpenRGB has connected (at most 15 s wait); not with `--keysweeper`/`--field` |
+| `--seed N` | Mine layout of the first game, so the same number gives the same board; implies `--keysweeper` |
+| `--paused` | Starts the game paused (keys go to other apps until Resume); needs `--field` |
+| `--test` | Starts the guided test of every device, once OpenRGB has connected (at most 15 s wait); not with the KeySweeper options |
+| `--stop` | Ends the open window's test or game |
+| `--quit` | Quits the open window the normal way (lighting restored) |
+| `--device ID` | Selects that device once it is listed (an id as in the hidden list, e.g. `usb:320f:505b`) |
+| `--config-dir DIR` | Keeps settings in `DIR` instead of the per-user folder |
+| `--no-openrgb` | Leaves OpenRGB alone this run; the saved setting is kept |
+| `--minimized` | Starts with the window minimized |
+| `--log-level FILTER` | `error` … `trace`, or any `RUST_LOG` filter; overrides `RUST_LOG` |
 | `-h`, `--help` / `-V`, `--version` | Print and exit without opening the window |
+
+`--stop` and `--quit` only talk to an open window: with none open they exit with status 1
+and open nothing. `--config-dir`, `--no-openrgb`, `--minimized` and `--log-level` apply to
+the start that opens the window; handed to an open one they are ignored (one instance per
+user, whatever the settings folder).
 
 Any other argument is refused without opening the window (exit status 2; on Windows in a
 message box unless the output is redirected). Option names are case-sensitive.
 
 Only one Input Tester runs at a time. Starting it again brings the open window to the front
-and the new process exits. With `--keysweeper`, `--field` or `--test` the open window also
-switches: `--keysweeper` keeps a game that is already running, `--field` starts over unless
-the game is already on that field, and none of them interrupt a running test.
+and the new process exits (`--minimized`, `--stop` and `--quit` leave the focus alone). The
+open window also applies the KeySweeper options, `--test`, `--device`, `--stop` and
+`--quit`: `--keysweeper` keeps a game that is already running, `--field` starts over unless
+the game is already on that field, `--seed` always deals a new board, and none of them
+interrupt a running test.
 
 The log is rewritten on every start: `$XDG_STATE_HOME/input-tester/input-tester.log` (usually
 `~/.local/state/input-tester/input-tester.log`) on Linux, `%TEMP%\input-tester.log` on Windows.
