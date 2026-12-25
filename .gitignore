@@ -2,3 +2,4 @@
 /node_modules
 /ui/www/main.js
 /src-tauri/gen
+/src-tauri/target
