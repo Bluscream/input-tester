@@ -4,7 +4,8 @@
 #
 # Build paths are remapped (`--remap-path-prefix`): $HOME becomes /home/user, the cargo home
 # /cargo, the repository /build. The build fails if a produced binary (the bare one, or the one
-# inside the AppImage or the .deb) still contains the home path.
+# inside the AppImage or the .deb) still contains any of those paths (also their real paths)
+# or a /run/media or /var/home prefix.
 #
 # Usage: scripts/build-linux-release.sh [out-dir]
 set -euo pipefail
@@ -44,21 +45,16 @@ target=$(cd src-tauri && cargo metadata --format-version 1 --no-deps |
     node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).target_directory))')
 release=$target/release
 
-# linuxdeploy leaves /tmp/appimage_extracted_* behind; remove only the ones this run created.
-tmp_before=$(compgen -G '/tmp/appimage_extracted_*' || true)
-cleanup_tmp() {
-    local d
-    for d in $(compgen -G '/tmp/appimage_extracted_*' || true); do
-        grep -qxF "$d" <<<"$tmp_before" || rm -rf -- "$d"
-    done
-}
-trap cleanup_tmp EXIT
+# The bundler (linuxdeploy) extracts itself under $TMPDIR and leaves that behind: give it a
+# private temporary folder and remove it afterwards, touching nothing else in /tmp.
+bundle_tmp=$(mktemp -d)
+trap 'rm -rf -- "$bundle_tmp"' EXIT
 
 npx tauri build --no-bundle
 mkdir -p "$out"
 # The bare binary before bundling: `tauri bundle` patches the bundle type into it in place.
 cp "$release/input-tester" "$out/input-tester-linux-x64"
-npx tauri bundle --bundles appimage,deb
+TMPDIR=$bundle_tmp npx tauri bundle --bundles appimage,deb
 cp "$release/bundle/appimage/Input Tester_${version}_amd64.AppImage" \
     "$out/input-tester-linux-x64.AppImage"
 cp "$release/bundle/deb/Input Tester_${version}_amd64.deb" "$out/input-tester_${version}_amd64.deb"
@@ -69,18 +65,22 @@ check=$(mktemp -d "$out/.check.XXXXXX")
 (cd "$check" && "$out/input-tester-linux-x64.AppImage" --appimage-extract usr/bin/input-tester >/dev/null)
 mkdir "$check/deb"
 (cd "$check/deb" && ar x "$out/input-tester_${version}_amd64.deb" && tar xf data.tar.* usr/bin/input-tester)
+repo_real=$(realpath "$repo")
+leak_patterns=(-e "$HOME" -e "$home_real" -e "$CARGO_HOME" -e "$repo" -e "$repo_real"
+    -e /run/media/ -e /var/home/)
 leaks=0
 for bin in "$out/input-tester-linux-x64" "$check/squashfs-root/usr/bin/input-tester" \
     "$check/deb/usr/bin/input-tester"; do
-    n=$(strings "$bin" | grep -cF -e "$HOME" -e "$home_real" || true)
+    n=$(strings "$bin" | grep -cF "${leak_patterns[@]}" || true)
     echo "local paths in ${bin#"$out/"}: $n"
     leaks=$((leaks + n))
 done
 rm -rf -- "$check"
 if ((leaks > 0)); then
-    echo "error: the binaries contain $leaks references to $HOME" >&2
+    echo "error: the binaries contain $leaks local build paths" >&2
     exit 1
 fi
 
-(cd "$out" && sha256sum input-tester* > SHA256SUMS)
+assets=(input-tester-linux-x64 input-tester-linux-x64.AppImage "input-tester_${version}_amd64.deb")
+(cd "$out" && sha256sum "${assets[@]}" > SHA256SUMS)
 echo "built $version into $out (SHA256SUMS written)"
