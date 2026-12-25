@@ -127,10 +127,10 @@
           </fieldset>
           <fieldset class="lights">
             <legend>Colours</legend>
-            <div class="light"><span>Untested</span><input type="color" name="lighting.idle.color" /><input type="number" name="lighting.idle.brightness" min="0" max="100" step="0.5" />%</div>
-            <div class="light"><span>Tested</span><input type="color" name="lighting.tested.color" /><input type="number" name="lighting.tested.brightness" min="0" max="100" step="0.5" />%</div>
-            <div class="light"><span>Held</span><input type="color" name="lighting.held.color" /><input type="number" name="lighting.held.brightness" min="0" max="100" step="0.5" />%</div>
-            <div class="light"><span>Background</span><input type="color" name="lighting.background.color" /><input type="number" name="lighting.background.brightness" min="0" max="100" step="0.5" />%</div>
+            <div class="light" title="During a Full Test: keys not pressed yet"><span>Untested</span><input type="color" name="lighting.idle.color" /><input type="number" name="lighting.idle.brightness" min="0" max="100" step="0.5" />%</div>
+            <div class="light" title="During a Full Test: keys already pressed"><span>Tested</span><input type="color" name="lighting.tested.color" /><input type="number" name="lighting.tested.brightness" min="0" max="100" step="0.5" />%</div>
+            <div class="light" title="A key while it is held down, in a test and outside one (outside a test it then fades back to the background)"><span>Held</span><input type="color" name="lighting.held.color" /><input type="number" name="lighting.held.brightness" min="0" max="100" step="0.5" />%</div>
+            <div class="light" title="Every key outside a test and outside KeySweeper, and keys that are not part of a test"><span>Background</span><input type="color" name="lighting.background.color" /><input type="number" name="lighting.background.brightness" min="0" max="100" step="0.5" />%</div>
             <label>After release
               <select name="lighting.release">
                 <option value="stay">Stay on tested colour</option>

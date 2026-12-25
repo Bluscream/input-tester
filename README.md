@@ -51,8 +51,8 @@
 | :---: | :---: |
 | <img src="docs/screenshots/devices.png" alt="Every device's layout in one grid: keyboard with OpenRGB mirror and a mouse" width="100%"> | <img src="docs/screenshots/keysweeper.png" alt="KeySweeper: a Minesweeper game on the main key block, numbers and unopened keys drawn on the keyboard" width="100%"> |
 | **All devices at once**: keyboard (mirroring its OpenRGB LEDs) and mouse cards, per-device progress | **KeySweeper**: Minesweeper on the keyboard and its LEDs, with Hint, Pause, New game and Quit |
-| <img src="docs/screenshots/settings.png" alt="Settings dialog with input, exit, window, OpenRGB and colour options" width="100%"> | |
-| **Settings**: capture and blocking, failsafe, exit combos, window mode, OpenRGB and colours | |
+| <img src="docs/screenshots/preview.png" alt="Live preview: pressed keys lit and marked as tested, held keys outlined" width="100%"> | <img src="docs/screenshots/settings.png" alt="Settings dialog with input, exit, window, OpenRGB and colour options" width="100%"> |
+| **Live preview**: pressed keys light up and fade, held keys are outlined, mirrored from the keyboard's LEDs | **Settings**: capture and blocking, failsafe, exit combos, window mode, OpenRGB and every colour and brightness |
 
 </details>
 
