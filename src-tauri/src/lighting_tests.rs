@@ -131,6 +131,15 @@ struct World {
     fail_set_leds: u32,
     /// Every `set_mode` takes this long.
     set_mode_delay: Duration,
+    /// Every `set_leds` waits this long before writing.
+    set_leds_delay: Duration,
+    /// Every `connect` takes this long.
+    connect_delay: Duration,
+    /// `connect` accepts but never answers (a stuck server).
+    connect_hangs: bool,
+    /// The next N `connect` calls fail: "connection refused" if `refuse`, else another error.
+    fail_connect: u32,
+    refuse: bool,
 }
 
 const ORIGINAL: Color = Color::new(1, 2, 3);
@@ -148,6 +157,11 @@ impl World {
             fail_set_mode: 0,
             fail_set_leds: 0,
             set_mode_delay: Duration::ZERO,
+            set_leds_delay: Duration::ZERO,
+            connect_delay: Duration::ZERO,
+            connect_hangs: false,
+            fail_connect: 0,
+            refuse: false,
         }))
     }
 }
@@ -191,32 +205,70 @@ impl Link for FakeLink {
         Ok(())
     }
 
-    fn set_leds(&mut self, colors: Vec<Color>) -> impl Future<Output = Result<()>> + Send {
+    async fn set_leds(&mut self, colors: Vec<Color>) -> Result<()> {
+        let delay = lock(&self.0).set_leds_delay;
+        tokio::time::sleep(delay).await;
         let mut w = lock(&self.0);
-        let result = if w.fail_set_leds > 0 {
+        if w.fail_set_leds > 0 {
             w.fail_set_leds -= 1;
-            Err(anyhow!("stream out of sync"))
-        } else {
-            w.state.colors = colors;
-            Ok(())
-        };
-        std::future::ready(result)
+            bail!("stream out of sync");
+        }
+        w.state.colors = colors;
+        Ok(())
     }
 }
 
 impl Connector for Fake {
     type Link = FakeLink;
 
-    fn connect(&self, _target: &Target) -> impl Future<Output = Result<(FakeLink, Names)>> + Send {
-        std::future::ready(Ok((FakeLink(Arc::clone(&self.0)), Vec::new())))
+    async fn connect(&self, _target: &Target) -> Result<(FakeLink, Names)> {
+        let (delay, hangs, fail, refuse) = {
+            let mut w = lock(&self.0);
+            let fail = w.fail_connect > 0;
+            w.fail_connect = w.fail_connect.saturating_sub(1);
+            (w.connect_delay, w.connect_hangs, fail, w.refuse)
+        };
+        tokio::time::sleep(delay).await;
+        if hangs {
+            std::future::pending::<()>().await;
+        }
+        if fail && refuse {
+            return Err(Unreachable("connection refused".to_owned()).into());
+        }
+        if fail {
+            bail!("handshake failed");
+        }
+        Ok((FakeLink(Arc::clone(&self.0)), Vec::new()))
     }
 }
 
 /// Starts the worker on `world`; returns its command channel.
 fn start(world: &Arc<Mutex<World>>) -> mpsc::UnboundedSender<Command> {
+    start_watched(world).0
+}
+
+/// Statuses the worker reported, in order.
+type Statuses = Arc<Mutex<Vec<DeviceStatus>>>;
+
+/// Starts the worker on `world`, recording the statuses it reports.
+fn start_watched(world: &Arc<Mutex<World>>) -> (mpsc::UnboundedSender<Command>, Statuses) {
     let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(run(Fake(Arc::clone(world)), rx, |_: Report| {}));
-    tx
+    let statuses: Statuses = Arc::default();
+    let seen = Arc::clone(&statuses);
+    tokio::spawn(run(Fake(Arc::clone(world)), rx, move |r: Report| {
+        if let Report::Status(s) = r {
+            seen.lock().unwrap_or_else(PoisonError::into_inner).push(s);
+        }
+    }));
+    (tx, statuses)
+}
+
+fn last_status(statuses: &Statuses) -> Option<DeviceStatus> {
+    statuses
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .last()
+        .cloned()
 }
 
 fn connect_cmd() -> Command {
@@ -325,4 +377,224 @@ async fn quit_replies_only_after_the_restore() {
     assert!(took >= Duration::from_secs(1), "{took:?}");
     assert!(took < END_BUDGET, "{took:?}");
     assert_eq!(shows(&world), ("Rainbow".to_owned(), vec![ORIGINAL; 3]));
+}
+
+// ---- audit round 6: the auditor's probes, adopted -----------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn audit_quit_during_restore_over_new_connection_keeps_stash() {
+    let world = World::new();
+    let tx = start(&world);
+    assert!(tx.send(connect_cmd()).is_ok());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        tx.send(Command::Apply(vec![Rgb::new(200, 0, 0); 3]))
+            .is_ok()
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(shows(&world), ("Direct".to_owned(), vec![APP; 3]));
+    {
+        let mut w = lock(&world);
+        w.fail_set_leds = 1; // the restore over the live connection fails once
+        w.connect_delay = Duration::from_secs(1); // the fresh connection is slow
+    }
+    assert!(tx.send(Command::Disconnect).is_ok());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    quit(&tx).await;
+    assert_eq!(shows(&world), ("Rainbow".to_owned(), vec![ORIGINAL; 3]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn audit_connect_queued_before_quit_does_not_retake_after_restore() {
+    let world = World::new();
+    lock(&world).set_mode_delay = Duration::from_secs(1);
+    let tx = start(&world);
+    assert!(tx.send(connect_cmd()).is_ok());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(tx.send(connect_cmd()).is_ok()); // a Reload while the first Connect is in flight
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    quit(&tx).await;
+    let original = ("Rainbow".to_owned(), vec![ORIGINAL; 3]);
+    assert_eq!(shows(&world), original, "right after quit");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(shows(&world), original, "5 s after quit");
+}
+
+#[tokio::test(start_paused = true)]
+async fn audit_backoff_stash_then_disconnect_then_quit() {
+    let world = World::new();
+    let tx = start(&world);
+    assert!(tx.send(connect_cmd()).is_ok());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    {
+        let mut w = lock(&world);
+        w.fail_set_leds = 1;
+        w.connect_delay = Duration::from_secs(1);
+    }
+    // Fails: the original is stashed and a reconnect is scheduled.
+    assert!(
+        tx.send(Command::Apply(vec![Rgb::new(200, 0, 0); 3]))
+            .is_ok()
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(tx.send(Command::Disconnect).is_ok()); // restore_stash connecting (1 s)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    quit(&tx).await;
+    assert_eq!(shows(&world), ("Rainbow".to_owned(), vec![ORIGINAL; 3]));
+}
+
+// ---- more worker cases --------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn a_stuck_server_is_not_responding() {
+    let world = World::new();
+    lock(&world).connect_hangs = true;
+    let (tx, statuses) = start_watched(&world);
+    assert!(tx.send(connect_cmd()).is_ok());
+    tokio::time::sleep(CONNECT_TIMEOUT + Duration::from_millis(100)).await;
+    assert!(
+        matches!(
+            last_status(&statuses),
+            Some(DeviceStatus::NotResponding { .. })
+        ),
+        "{:?}",
+        last_status(&statuses)
+    );
+    let took = quit(&tx).await;
+    assert!(took < Duration::from_millis(100), "{took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_connection_is_unreachable() {
+    let world = World::new();
+    {
+        let mut w = lock(&world);
+        w.fail_connect = 1;
+        w.refuse = true;
+    }
+    let (tx, statuses) = start_watched(&world);
+    assert!(tx.send(connect_cmd()).is_ok());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        matches!(
+            last_status(&statuses),
+            Some(DeviceStatus::Error {
+                unreachable: true,
+                ..
+            })
+        ),
+        "{:?}",
+        last_status(&statuses)
+    );
+    // Another kind of failure is an error, but not "unreachable" (no install offer).
+    lock(&world).fail_connect = 1;
+    lock(&world).refuse = false;
+    tokio::time::sleep(Duration::from_millis(1000)).await; // the reconnect fires
+    assert!(
+        matches!(
+            last_status(&statuses),
+            Some(DeviceStatus::Error {
+                unreachable: false,
+                ..
+            })
+        ),
+        "{:?}",
+        last_status(&statuses)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_reconnect_keeps_the_stash_for_later() {
+    let world = World::new();
+    let tx = start(&world);
+    assert!(tx.send(connect_cmd()).is_ok());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        tx.send(Command::Apply(vec![Rgb::new(200, 0, 0); 3]))
+            .is_ok()
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The live restore fails, and so does the fresh connection to restore over.
+    {
+        let mut w = lock(&world);
+        w.fail_set_leds = 1;
+        w.fail_connect = 1;
+    }
+    assert!(tx.send(Command::Disconnect).is_ok());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(shows(&world).0, "Direct", "nothing restored yet");
+    quit(&tx).await;
+    assert_eq!(shows(&world), ("Rainbow".to_owned(), vec![ORIGINAL; 3]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn quit_while_the_fresh_restore_is_writing_keeps_the_stash() {
+    let world = World::new();
+    let tx = start(&world);
+    assert!(tx.send(connect_cmd()).is_ok());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        tx.send(Command::Apply(vec![Rgb::new(200, 0, 0); 3]))
+            .is_ok()
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The live restore fails; over the new connection, writing the colours back is slow and
+    // has not happened yet when the app quits.
+    {
+        let mut w = lock(&world);
+        w.fail_set_leds = 1;
+        w.set_leds_delay = Duration::from_millis(400);
+    }
+    assert!(tx.send(Command::Disconnect).is_ok());
+    tokio::time::sleep(Duration::from_millis(600)).await; // live try done, fresh write pending
+    assert_eq!(
+        shows(&world),
+        ("Direct".to_owned(), vec![APP; 3]),
+        "nothing restored yet"
+    );
+    lock(&world).set_leds_delay = Duration::ZERO;
+    quit(&tx).await;
+    assert_eq!(shows(&world), ("Rainbow".to_owned(), vec![ORIGINAL; 3]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_restores_and_reports_disabled() {
+    let world = World::new();
+    let (tx, statuses) = start_watched(&world);
+    assert!(tx.send(connect_cmd()).is_ok());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        tx.send(Command::Apply(vec![Rgb::new(200, 0, 0); 3]))
+            .is_ok()
+    );
+    assert!(tx.send(Command::Disconnect).is_ok());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(shows(&world), ("Rainbow".to_owned(), vec![ORIGINAL; 3]));
+    assert_eq!(last_status(&statuses), Some(DeviceStatus::Disabled));
+}
+
+#[tokio::test(start_paused = true)]
+async fn commands_behind_an_in_flight_connect_run_after_it() {
+    let world = World::new();
+    lock(&world).set_mode_delay = Duration::from_millis(500);
+    let tx = start(&world);
+    assert!(tx.send(connect_cmd()).is_ok());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Queued while the take-over is still switching modes.
+    assert!(
+        tx.send(Command::Apply(vec![Rgb::new(200, 0, 0); 3]))
+            .is_ok()
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        shows(&world).1,
+        vec![ORIGINAL; 3],
+        "not yet: the Connect runs"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        shows(&world),
+        ("Direct".to_owned(), vec![APP; 3]),
+        "then the frame"
+    );
 }

@@ -283,8 +283,9 @@ struct State<L> {
 }
 
 /// The worker loop. Commands run one at a time, except that an `End` (quit) cancels the
-/// command in flight (a slow Connect, a stuck frame) and runs at once, so quitting always gets
-/// its whole [`END_BUDGET`]. Other commands arriving meanwhile wait their turn.
+/// command in flight (a slow Connect, a stuck frame) and runs at once, so quitting gets its
+/// whole [`END_BUDGET`] rather than waiting behind that command. Other commands arriving
+/// meanwhile wait their turn; once an `End` is accepted, nothing else runs (see `cancellable`).
 async fn run<C: Connector>(
     connector: C,
     mut rx: mpsc::UnboundedReceiver<Command>,
@@ -297,7 +298,14 @@ async fn run<C: Connector>(
         stash: None,
     };
     let mut queue: VecDeque<Command> = VecDeque::new();
+    // After an `End` the worker is done: later commands are dropped (another End is still
+    // answered, and retries a restore that did not succeed).
+    let mut ended = false;
     while let Some((mut cmd, failures)) = next_command(&mut rx, &mut queue, &mut st).await {
+        if ended && !matches!(cmd, Command::End { .. }) {
+            tracing::debug!("openrgb: ignoring a command after quit");
+            continue;
+        }
         // Only the newest colour frame matters; skip frames already superseded.
         while matches!(cmd, Command::Apply(_)) {
             match queue.pop_front().or_else(|| rx.try_recv().ok()) {
@@ -332,6 +340,8 @@ async fn run<C: Connector>(
             wanted,
         );
         let outcome = if is_end {
+            ended = true;
+            queue.clear();
             Some(work.await)
         } else {
             cancellable(work, &mut rx, &mut queue).await
@@ -344,8 +354,9 @@ async fn run<C: Connector>(
     }
 }
 
-/// Runs `work` while watching the channel: an `End` cancels it (and is queued to run next),
-/// other commands are queued behind it. `None` if it was cancelled.
+/// Runs `work` while watching the channel: an `End` cancels it and replaces everything queued
+/// (nothing queued before a quit may run after it), other commands are queued behind it.
+/// `None` if it was cancelled.
 async fn cancellable<T>(
     work: impl Future<Output = T>,
     rx: &mut mpsc::UnboundedReceiver<Command>,
@@ -359,7 +370,11 @@ async fn cancellable<T>(
             next = rx.recv() => match next {
                 Some(end @ Command::End { .. }) => {
                     tracing::info!("openrgb: quitting; cancelling the command in flight");
-                    queue.push_front(end);
+                    if !queue.is_empty() {
+                        tracing::info!(dropped = queue.len(), "openrgb: dropping commands queued before quit");
+                    }
+                    queue.clear();
+                    queue.push_back(end);
                     return None;
                 }
                 Some(other) => queue.push_back(other),
@@ -630,45 +645,31 @@ async fn end_with_retry<C: Connector>(
 
 /// Restores a stashed lighting over a fresh connection, each step within [`STEP_TIMEOUT`].
 /// On failure the stash is kept.
+///
+/// The stash stays in place until the restore succeeded (it is copied, never moved out), so
+/// this future may be cancelled at any await (an `End` cancelling a Disconnect or Connect)
+/// without losing the device's own lighting.
 async fn restore_stash<C: Connector>(
     connector: &C,
     stash: &mut Option<Stash>,
     report: &impl Fn(Report),
 ) -> Result<()> {
-    let Some(Stash { target, saved }) = stash.take() else {
+    let Some(Stash { target, saved }) = stash.clone() else {
         return Ok(());
     };
     let connecting = connector.connect(&target);
-    let link = match bounded(
-        STEP_TIMEOUT,
-        "reconnecting to restore the lighting",
-        connecting,
-    )
-    .await
-    {
-        Ok((link, _)) => link,
-        Err(e) => {
-            *stash = Some(Stash { target, saved });
-            return Err(e);
-        }
-    };
+    let what = "reconnecting to restore the lighting";
+    let (link, _) = bounded(STEP_TIMEOUT, what, connecting).await?;
     let mut fresh = Connection {
         link,
         saved: Some(saved),
         target,
     };
     let what = "restoring the lighting over a new connection";
-    let result = bounded(STEP_TIMEOUT, what, end(Some(&mut fresh), true, report)).await;
-    // `end` keeps the saved state until it succeeded.
-    if let Some(saved) = fresh.saved.take() {
-        *stash = Some(Stash {
-            target: fresh.target,
-            saved,
-        });
-    } else {
-        tracing::info!("restored the stashed lighting");
-    }
-    result
+    bounded(STEP_TIMEOUT, what, end(Some(&mut fresh), true, report)).await?;
+    *stash = None;
+    tracing::info!("restored the stashed lighting");
+    Ok(())
 }
 
 /// Puts the remembered lighting back (if `restore`) and forgets it. On failure the remembered
