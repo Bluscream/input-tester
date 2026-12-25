@@ -17,7 +17,7 @@ dep-install = { git = "https://github.com/Bluscream/dep-install", rev = "a8bb3d8
 openrgb2 = "0.4.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["image-png"] }
 tokio = { version = "1", features = ["macros", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

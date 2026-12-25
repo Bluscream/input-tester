@@ -487,7 +487,40 @@ const gameButtons = {
 };
 el("game-status").append(gameText, ...Object.values(gameButtons));
 
+/** The 💣 emoji as PNG bytes, drawn with the webview's colour-emoji font. */
+function bombPng(): Promise<number[]> {
+  const size = 64;
+  const canvas = make("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return Promise.reject(new Error("no 2d canvas"));
+  ctx.font = `${size * 0.8}px "Segoe UI Emoji", "Noto Color Emoji", "Apple Color Emoji", sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("💣", size / 2, size / 2 + size * 0.05);
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (!blob) { reject(new Error("canvas export failed")); return; }
+      blob.arrayBuffer().then((b) => resolve(Array.from(new Uint8Array(b))), reject);
+    }, "image/png");
+  });
+}
+
+/** Whether the window currently wears the KeySweeper look (only switch on changes). */
+let sweeperLook = false;
+
+function renderSweeperLook(on: boolean): void {
+  if (on === sweeperLook) return;
+  sweeperLook = on;
+  el("app-title").textContent = on ? "KeySweeper" : "Input Tester";
+  document.title = on ? "KeySweeper" : "Input Tester";
+  const icon = on ? bombPng() : Promise.resolve(null);
+  icon.then((png) => invoke("set_game_window", { icon: png })).catch(console.error);
+}
+
 function renderGame(g: GameView | null): void {
+  renderSweeperLook(g !== null);
   const status = el("game-status");
   status.hidden = g === null;
   document.body.classList.toggle("playing-game", g !== null);

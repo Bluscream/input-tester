@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use input_tester_core::Settings;
 use input_tester_core::minesweeper::Field;
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::openrgb_setup;
 use crate::state::{App, Snapshot};
@@ -87,6 +87,24 @@ pub fn toggle_game(app: AppState<'_>) {
 #[tauri::command]
 pub fn pick_game_field(app: AppState<'_>, field: Field) {
     app.pick_game_field(field);
+}
+
+/// Minesweeper's look for the window: `icon` (PNG bytes drawn by the page) and the title
+/// `KeySweeper` while on; the app's own icon and title when `icon` is `None`.
+#[tauri::command]
+pub fn set_game_window(window: tauri::WebviewWindow, icon: Option<Vec<u8>>) -> Result<(), String> {
+    let app = window.app_handle();
+    let (image, title) = match icon {
+        Some(png) => (
+            Some(tauri::image::Image::from_bytes(&png).map_err(|e| e.to_string())?),
+            "KeySweeper",
+        ),
+        None => (app.default_window_icon().cloned(), "Input Tester"),
+    };
+    if let Some(image) = image {
+        window.set_icon(image).map_err(|e| e.to_string())?;
+    }
+    window.set_title(title).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
