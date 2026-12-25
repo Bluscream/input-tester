@@ -60,6 +60,17 @@
         </section>
       </div>
 
+      <dialog id="install-dialog" class="confirm" aria-labelledby="install-title">
+        <h2 id="install-title"></h2>
+        <p>This runs:</p>
+        <pre><code id="install-cmd"></code></pre>
+        <p id="install-note" class="note"></p>
+        <div class="form-actions">
+          <button id="install-cancel" type="button">Cancel</button>
+          <button id="install-go" type="button" class="primary">Install</button>
+        </div>
+      </dialog>
+
       <dialog id="settings-dialog" class="settings" aria-labelledby="settings-title">
         <div class="dialog-head">
           <h2 id="settings-title">⚙ Settings</h2>

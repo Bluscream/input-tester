@@ -219,6 +219,11 @@ body.playing-game .legend, body.playing-game #unmapped { display: none; }
 /* Toggle buttons fill with colour while on. */
 button.toggle[aria-pressed="true"] { background: #b45309; border-color: #b45309; color: #fff; }
 .game-status button { padding: 3px 10px; font-size: 12px; }
+dialog.confirm { max-width: min(560px, calc(100vw - 32px)); border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text); padding: 16px 20px; }
+dialog.confirm::backdrop { background: rgb(0 0 0 / 0.5); }
+dialog.confirm h2 { font-size: 16px; margin: 0 0 8px; }
+dialog.confirm p { margin: 0 0 6px; }
+dialog.confirm pre { margin: 0 0 8px; padding: 8px 10px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line); white-space: pre-wrap; word-break: break-all; font-size: 12px; }
 /* OpenRGB missing / not running */
 .setup-banner { background: var(--panel); border: 1px solid #b45309; border-radius: 10px; padding: 10px 16px; margin-bottom: 16px; }
 .setup-banner p { margin: 0 0 8px; }

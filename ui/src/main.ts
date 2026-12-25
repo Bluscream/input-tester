@@ -443,6 +443,26 @@ function busy(text: string, step: Promise<string | null>): void {
     });
 }
 
+/** Shows the exact install command and runs `go` only on confirmation. */
+const installDialog = el<HTMLDialogElement>("install-dialog");
+let installGo: (() => void) | null = null;
+el("install-cancel").addEventListener("click", () => { installDialog.close(); });
+el("install-go").addEventListener("click", () => {
+  installDialog.close();
+  installGo?.();
+});
+installDialog.addEventListener("close", () => { installGo = null; });
+
+function confirmInstall(p: SetupView["plans"][number], go: () => void): void {
+  el("install-title").textContent = `Install OpenRGB with ${p.manager}?`;
+  el("install-cmd").textContent = p.command;
+  el("install-note").textContent = p.needsReboot
+    ? "Needs a reboot before OpenRGB can be used."
+    : "A permission prompt may appear.";
+  installGo = go;
+  installDialog.showModal();
+}
+
 function showSetup(v: SetupView): void {
   const cancel = action("Cancel", hideSetup);
   const download = v.url ? [action("Download page", () => { call("openrgb_download"); })] : [];
@@ -453,10 +473,15 @@ function showSetup(v: SetupView): void {
     ]);
     return;
   }
-  const installs = v.plans.map((p, i) =>
-    action(`Install with ${p.manager}${p.needsReboot ? " (needs reboot)" : ""}`, () => {
-      busy(`Installing OpenRGB with ${p.manager}… a permission prompt may appear.`, invoke<string>("openrgb_install", { index: i }));
-    }, p.command, i === 0));
+  const installs = v.plans.map((p, i) => {
+    const b = action(`Install with ${p.manager}${p.needsReboot ? " (needs reboot)" : ""}`, () => {
+      confirmInstall(p, () => {
+        busy(`Installing OpenRGB with ${p.manager}… a permission prompt may appear.`, invoke<string>("openrgb_install", { index: i }));
+      });
+    }, "", i === 0);
+    b.title = p.command;
+    return b;
+  });
   banner(
     installs.length ? "OpenRGB is not installed. Per-key lighting needs it." : "OpenRGB is not installed, and no supported package manager was found.",
     [...installs, ...download, cancel],
