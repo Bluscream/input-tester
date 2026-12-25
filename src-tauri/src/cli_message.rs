@@ -16,13 +16,8 @@ use windows_sys::Win32::{
     },
 };
 
-/// Whether stdout (or stderr, for errors) leads somewhere: a file, pipe or console.
-fn output_goes_somewhere(error: bool) -> bool {
-    let which = if error {
-        STD_ERROR_HANDLE
-    } else {
-        STD_OUTPUT_HANDLE
-    };
+/// Whether the standard handle `which` leads somewhere: a file, pipe or console.
+fn leads_somewhere(which: u32) -> bool {
     // SAFETY: queries this process's standard handle; no pointers involved.
     let handle = unsafe { GetStdHandle(which) };
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
@@ -30,6 +25,12 @@ fn output_goes_somewhere(error: bool) -> bool {
     }
     // SAFETY: `handle` is a valid standard handle owned by the process for its lifetime.
     unsafe { GetFileType(handle) != FILE_TYPE_UNKNOWN }
+}
+
+/// Whether the printed text already reaches someone: stdout for `--help`/`--version`; for an
+/// argument error, stdout or stderr (a script may redirect either).
+fn output_goes_somewhere(error: bool) -> bool {
+    leads_somewhere(STD_OUTPUT_HANDLE) || (error && leads_somewhere(STD_ERROR_HANDLE))
 }
 
 /// `text` as a NUL-terminated UTF-16 string.
