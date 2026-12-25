@@ -25,6 +25,7 @@ type DeviceStatus =
   | { state: "connecting" }
   | { state: "connected"; name: string; leds: number }
   | { state: "error"; message: string; unreachable: boolean }
+  | { state: "notResponding"; message: string }
   | { state: "unsupported"; name: string; message: string };
 
 type DeviceKind = "keyboard" | "mouse" | "gamepad" | "wheel" | "joystick" | "other";
@@ -499,7 +500,9 @@ function showSetup(v: SetupView): void {
 function renderSetup(s: Snapshot): void {
   if (setupBusy) return;
   // A server that answered (even about a device it cannot drive) is installed and running.
-  const answered = s.device.state === "connected" || s.device.state === "unsupported";
+  // A stuck server ("not responding") is there too: no install or start offer for it.
+  const answered = s.device.state === "connected" || s.device.state === "unsupported"
+    || s.device.state === "notResponding";
   if (answered || s.device.state === "disabled") {
     if (answered) hideSetup();
     setupOffered = false;
@@ -670,6 +673,7 @@ function statusText(s: Snapshot): string {
     : d.state === "connecting" ? "OpenRGB: connecting…"
     : d.state === "error" ? `OpenRGB error: ${d.message}`
     : d.state === "unsupported" ? `OpenRGB: ${d.message}`
+    : d.state === "notResponding" ? `OpenRGB: ${d.message}`
     : "OpenRGB: off";
   const input = s.inputBackend === "webview"
     ? `Input: this window only${s.inputError ? ` (${s.inputError})` : ""}`

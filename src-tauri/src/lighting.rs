@@ -1,22 +1,22 @@
 //! `OpenRGB` worker: owns the SDK connection and applies colour updates in order.
+//!
+//! The worker talks to the device only through [`Connector`] and [`Link`], the handful of
+//! operations it needs (connect, read the device's state, switch mode, write colours), so its
+//! timing and restore rules are tested against a fake (`lighting_tests.rs`). The real
+//! implementation over `openrgb2` is in `lighting_openrgb.rs`.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use input_tester_core::Rgb;
-use input_tester_core::device::usb_ids;
-use openrgb2::{Color, ColorMode, Controller, DeviceType, ModeData, ModeFlag, OpenRgbClient};
+use openrgb2::Color;
 use serde::Serialize;
-use std::time::Duration;
+use std::{collections::VecDeque, future::Future, time::Duration};
 use tokio::sync::mpsc;
 
-const CLIENT_NAME: &str = "input-tester";
-/// Highest SDK protocol `openrgb2` 0.4 speaks. (Requesting 5 does not work: its handshake
-/// always negotiates with 6 and then misreads the replies.)
-///
-/// Known `openrgb2` weakness: on 6 every LED update waits for an acknowledgement under a 1 s
-/// timeout, and a timeout firing mid-packet leaves the stream desynchronised
-/// (`expected OpenRGB magic value`). The worker therefore never reuses a connection after an
-/// error and reconnects with backoff.
-const PROTOCOL_VERSION: u32 = 6;
+#[path = "lighting_openrgb.rs"]
+mod openrgb;
+#[cfg(test)]
+#[path = "lighting_tests.rs"]
+mod tests;
 
 /// Reconnect delays after a lost connection; the last one repeats.
 const BACKOFF: [Duration; 6] = [
@@ -62,6 +62,11 @@ pub enum DeviceStatus {
         /// offers to install or start it). Other errors are retried quietly.
         unreachable: bool,
     },
+    /// A server accepted the connection but stopped answering; retried, and the UI offers no
+    /// install or start (`OpenRGB` is there, just stuck).
+    NotResponding {
+        message: String,
+    },
     /// Connected, but the device cannot be driven live; not retried until the next Reload.
     Unsupported {
         name: String,
@@ -81,6 +86,18 @@ impl std::fmt::Display for Unreachable {
 
 impl std::error::Error for Unreachable {}
 
+/// The SDK server accepted the connection but did not answer in time.
+#[derive(Debug)]
+struct NotResponding(String);
+
+impl std::fmt::Display for NotResponding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotResponding {}
+
 /// The device has no mode the app can drive live; retrying cannot help.
 #[derive(Debug)]
 struct NoLiveMode {
@@ -97,9 +114,9 @@ impl std::fmt::Display for NoLiveMode {
 impl std::error::Error for NoLiveMode {}
 
 /// What the mode choice needs to know about one mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ModeTraits<'a> {
-    name: &'a str,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModeInfo {
+    name: String,
     per_led: bool,
     /// Every change is written to the device's own memory.
     auto_save: bool,
@@ -107,18 +124,36 @@ struct ModeTraits<'a> {
     animated: bool,
 }
 
-impl<'a> From<&'a ModeData> for ModeTraits<'a> {
-    fn from(m: &'a ModeData) -> Self {
-        Self {
-            name: m.name(),
-            per_led: m.color_mode() == ColorMode::PerLED,
-            auto_save: m.flags().contains(ModeFlag::AutomaticSave),
-            animated: m.flags().contains(ModeFlag::HasSpeed)
-                || m.flags().contains(ModeFlag::HasDirectionLR)
-                || m.flags().contains(ModeFlag::HasDirectionUD)
-                || m.flags().contains(ModeFlag::HasDirectionHV),
-        }
-    }
+/// What a device shows right now.
+#[derive(Debug, Clone, PartialEq)]
+struct DeviceState {
+    modes: Vec<ModeInfo>,
+    active: String,
+    colors: Vec<Color>,
+}
+
+/// One connected `OpenRGB` device: the operations the worker uses.
+trait Link: Send {
+    fn name(&self) -> String;
+    fn led_names(&self) -> Vec<String>;
+    /// Re-reads the device's modes, active mode and colours.
+    fn read_state(&mut self) -> impl Future<Output = Result<DeviceState>> + Send;
+    /// Switches to the mode named `mode` (at full brightness if `max_brightness`).
+    fn set_mode(
+        &mut self,
+        mode: &str,
+        max_brightness: bool,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn set_leds(&mut self, colors: Vec<Color>) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Every `OpenRGB` device's USB vendor id, product id and name.
+type Names = Vec<(u16, u16, String)>;
+
+/// Opens [`Link`]s; also returns every device's USB ids and name, for naming input devices.
+trait Connector: Send + Sync {
+    type Link: Link;
+    fn connect(&self, target: &Target) -> impl Future<Output = Result<(Self::Link, Names)>> + Send;
 }
 
 /// Picks the mode to drive the LEDs in: per-LED colours that are not saved to the device.
@@ -129,14 +164,14 @@ impl<'a> From<&'a ModeData> for ModeTraits<'a> {
 /// second. So is an effect mode (speed or direction settings, like a per-LED "Breathing"),
 /// unless it is named like a still mode ("Direct", "Custom", "Static"). Returns the mode's
 /// index, or the reason none fits.
-fn live_mode(device: &str, modes: &[ModeTraits<'_>]) -> Result<usize, NoLiveMode> {
-    let still = |m: &ModeTraits<'_>| {
+fn live_mode(device: &str, modes: &[ModeInfo]) -> Result<usize, NoLiveMode> {
+    let still = |m: &ModeInfo| {
         !m.animated
             || ["direct", "custom", "static"]
                 .iter()
                 .any(|n| m.name.eq_ignore_ascii_case(n))
     };
-    let usable = |m: &ModeTraits<'_>| m.per_led && !m.auto_save && still(m);
+    let usable = |m: &ModeInfo| m.per_led && !m.auto_save && still(m);
     let direct = modes
         .iter()
         .position(|m| usable(m) && m.name.eq_ignore_ascii_case("direct"));
@@ -176,10 +211,8 @@ pub enum Report {
     Names(Vec<(u16, u16, String)>),
 }
 
-struct Connection {
-    // Kept alive: the controller talks through the client's protocol handle.
-    _client: OpenRgbClient,
-    controller: Controller,
+struct Connection<L> {
+    link: L,
     saved: Option<Saved>,
     /// Host, port and device name it was made with, to reconnect for a restore.
     target: Target,
@@ -208,11 +241,11 @@ struct Stash {
 const STEP_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// How long connecting, or taking the device over, may take before the worker gives up and
-/// retries: so a queued `End` (quit) never waits behind a stuck server.
+/// retries. (A quit does not wait for this: an `End` cancels whatever runs; see [`run`].)
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The most an `End` (quit) may take in all, every restore attempt included; `App::quit` waits
-/// this long plus a margin. Three steps fit with room to spare.
+/// The most an `End` (quit) may take in all, every restore attempt included. `End` starts at
+/// once (it cancels any command in flight), so `App::quit` waits this long plus a margin.
 pub const END_BUDGET: Duration = Duration::from_secs(5);
 
 /// The original lighting of `target` after a take-over that read `taken` from the device:
@@ -234,76 +267,149 @@ struct Retry {
 }
 
 pub fn spawn(report: impl Fn(Report) + Send + Sync + 'static) -> mpsc::UnboundedSender<Command> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
-    tauri::async_runtime::spawn(async move {
-        let mut conn: Option<Connection> = None;
-        // The last Connect, kept while lighting is wanted (cleared by Disconnect/End).
-        let mut target: Option<Target> = None;
-        let mut retry: Option<Retry> = None;
-        // A device's own lighting not restored yet, kept across reconnects (see `Stash`).
-        let mut stash: Option<Stash> = None;
-        loop {
-            let mut cmd = if let Some(r) = retry.as_ref() {
-                tokio::select! {
-                    next = rx.recv() => match next { Some(c) => c, None => break },
-                    () = tokio::time::sleep_until(r.at) => {
-                        let r = retry.take().map_or(0, |r| r.failures);
-                        tracing::info!(attempt = r + 1, "openrgb: reconnecting");
-                        let Some((host, port, device)) = target.clone() else { continue };
-                        retry = attempt(Command::Connect { host, port, device }, &mut conn, &mut stash, &report, r, true).await;
-                        continue;
-                    }
-                }
-            } else {
-                match rx.recv().await {
-                    Some(c) => c,
-                    None => break,
-                }
-            };
-            // Only the newest colour frame matters; skip frames already superseded.
-            while matches!(cmd, Command::Apply(_)) {
-                match rx.try_recv() {
-                    Ok(next) => cmd = next,
-                    Err(_) => break,
-                }
-            }
-            match &cmd {
-                // The stash is settled by `handle`: restored on Disconnect/End and before a
-                // Connect to another device, or used as the original for the same device.
-                Command::Connect { host, port, device } => {
-                    target = Some((host.clone(), *port, device.clone()));
-                    retry = None;
-                }
-                Command::Disconnect | Command::End { .. } => {
-                    target = None;
-                    retry = None;
-                }
-                // While waiting to reconnect there is nothing to apply to.
-                Command::Apply(_) if retry.is_some() => continue,
-                Command::Apply(_) => {}
-            }
-            let wanted = target.is_some();
-            if let Some(r) = attempt(cmd, &mut conn, &mut stash, &report, 0, wanted).await
-                && wanted
-            {
-                retry = Some(r);
-            }
-        }
-    });
+    let (tx, rx) = mpsc::unbounded_channel::<Command>();
+    tauri::async_runtime::spawn(run(openrgb::Sdk, rx, report));
     tx
 }
 
+/// The worker's state between commands.
+struct State<L> {
+    conn: Option<Connection<L>>,
+    /// The last Connect, kept while lighting is wanted (cleared by Disconnect/End).
+    target: Option<Target>,
+    retry: Option<Retry>,
+    /// A device's own lighting not restored yet, kept across reconnects (see `Stash`).
+    stash: Option<Stash>,
+}
+
+/// The worker loop. Commands run one at a time, except that an `End` (quit) cancels the
+/// command in flight (a slow Connect, a stuck frame) and runs at once, so quitting always gets
+/// its whole [`END_BUDGET`]. Other commands arriving meanwhile wait their turn.
+async fn run<C: Connector>(
+    connector: C,
+    mut rx: mpsc::UnboundedReceiver<Command>,
+    report: impl Fn(Report),
+) {
+    let mut st: State<C::Link> = State {
+        conn: None,
+        target: None,
+        retry: None,
+        stash: None,
+    };
+    let mut queue: VecDeque<Command> = VecDeque::new();
+    while let Some((mut cmd, failures)) = next_command(&mut rx, &mut queue, &mut st).await {
+        // Only the newest colour frame matters; skip frames already superseded.
+        while matches!(cmd, Command::Apply(_)) {
+            match queue.pop_front().or_else(|| rx.try_recv().ok()) {
+                Some(next) => cmd = next,
+                None => break,
+            }
+        }
+        match &cmd {
+            // The stash is settled by `handle`: restored on Disconnect/End and before a
+            // Connect to another device, or used as the original for the same device.
+            Command::Connect { host, port, device } => {
+                st.target = Some((host.clone(), *port, device.clone()));
+                st.retry = None;
+            }
+            Command::Disconnect | Command::End { .. } => {
+                st.target = None;
+                st.retry = None;
+            }
+            // While waiting to reconnect there is nothing to apply to.
+            Command::Apply(_) if st.retry.is_some() => continue,
+            Command::Apply(_) => {}
+        }
+        let wanted = st.target.is_some();
+        let is_end = matches!(cmd, Command::End { .. });
+        let work = attempt(
+            cmd,
+            &connector,
+            &mut st.conn,
+            &mut st.stash,
+            &report,
+            failures,
+            wanted,
+        );
+        let outcome = if is_end {
+            Some(work.await)
+        } else {
+            cancellable(work, &mut rx, &mut queue).await
+        };
+        if let Some(Some(retry)) = outcome
+            && wanted
+        {
+            st.retry = Some(retry);
+        }
+    }
+}
+
+/// Runs `work` while watching the channel: an `End` cancels it (and is queued to run next),
+/// other commands are queued behind it. `None` if it was cancelled.
+async fn cancellable<T>(
+    work: impl Future<Output = T>,
+    rx: &mut mpsc::UnboundedReceiver<Command>,
+    queue: &mut VecDeque<Command>,
+) -> Option<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut work => return Some(done),
+            next = rx.recv() => match next {
+                Some(end @ Command::End { .. }) => {
+                    tracing::info!("openrgb: quitting; cancelling the command in flight");
+                    queue.push_front(end);
+                    return None;
+                }
+                Some(other) => queue.push_back(other),
+                // The app is gone: let the command finish.
+                None => return Some(work.await),
+            },
+        }
+    }
+}
+
+/// The next command: queued ones first, else the channel or, while a reconnect is due, a
+/// synthetic Connect when its time comes (with the failure count for the backoff).
+async fn next_command<L>(
+    rx: &mut mpsc::UnboundedReceiver<Command>,
+    queue: &mut VecDeque<Command>,
+    st: &mut State<L>,
+) -> Option<(Command, usize)> {
+    loop {
+        if let Some(cmd) = queue.pop_front() {
+            return Some((cmd, 0));
+        }
+        let Some(at) = st.retry.as_ref().map(|r| r.at) else {
+            return rx.recv().await.map(|c| (c, 0));
+        };
+        tokio::select! {
+            next = rx.recv() => return next.map(|c| (c, 0)),
+            () = tokio::time::sleep_until(at) => {
+                let failures = st.retry.take().map_or(0, |r| r.failures);
+                tracing::info!(attempt = failures + 1, "openrgb: reconnecting");
+                if let Some((host, port, device)) = st.target.clone() {
+                    return Some((Command::Connect { host, port, device }, failures));
+                }
+            }
+        }
+    }
+}
+
 /// Runs one command. On failure drops the connection, reports the error, and returns the
-/// next retry (`failures` counts earlier failed reconnects, for the backoff).
-async fn attempt(
+/// next retry (`failures` counts earlier failed reconnects, for the backoff; `retrying` says
+/// whether one will actually follow).
+async fn attempt<C: Connector>(
     cmd: Command,
-    conn: &mut Option<Connection>,
+    connector: &C,
+    conn: &mut Option<Connection<C::Link>>,
     stash: &mut Option<Stash>,
     report: &impl Fn(Report),
     failures: usize,
     retrying: bool,
 ) -> Option<Retry> {
-    let e = handle(cmd, conn, stash, report).await.err()?;
+    let e = handle(cmd, connector, conn, stash, report).await.err()?;
     if let Some(unsupported) = e.downcast_ref::<NoLiveMode>() {
         // Nothing was changed on the device; let it go and wait for the next Reload. A stash
         // (from an earlier take-over) stays, to be restored on quit.
@@ -333,93 +439,73 @@ async fn attempt(
     }
     let delay = BACKOFF[failures.min(BACKOFF.len() - 1)];
     tracing::warn!("openrgb: {e:#}; retrying in {}s", delay.as_secs());
-    report(Report::Status(DeviceStatus::Error {
-        message: if retrying {
-            format!("{e:#} (reconnecting automatically)")
+    let message = if retrying {
+        format!("{e:#} (reconnecting automatically)")
+    } else {
+        format!("{e:#}")
+    };
+    report(Report::Status(
+        if e.downcast_ref::<NotResponding>().is_some() {
+            DeviceStatus::NotResponding { message }
         } else {
-            format!("{e:#}")
+            DeviceStatus::Error {
+                message,
+                unreachable: e.downcast_ref::<Unreachable>().is_some(),
+            }
         },
-        unreachable: e.downcast_ref::<Unreachable>().is_some(),
-    }));
+    ));
     Some(Retry {
         failures: failures + 1,
         at: tokio::time::Instant::now() + delay,
     })
 }
 
-async fn handle(
+/// `fut` within `limit`, or the error "`what` timed out".
+async fn bounded<T>(
+    limit: Duration,
+    what: &str,
+    fut: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(limit, fut)
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("{what} timed out")))
+}
+
+async fn handle<C: Connector>(
     cmd: Command,
-    conn: &mut Option<Connection>,
+    connector: &C,
+    conn: &mut Option<Connection<C::Link>>,
     stash: &mut Option<Stash>,
     report: &impl Fn(Report),
 ) -> Result<()> {
     match cmd {
         Command::Connect { host, port, device } => {
-            let target: Target = (host, port, device);
-            // Give the previous device its own lighting back before letting go of it; what
-            // cannot be restored now is stashed.
-            if let Err(e) = end_with_retry(conn, true, stash, report).await {
-                tracing::warn!("restoring lighting before reconnect failed: {e:#}");
-            }
-            *conn = None;
-            // Another device's unrestored lighting: one bounded try before moving on.
-            if stash.as_ref().is_some_and(|s| s.target != target)
-                && let Err(e) = restore_stash(stash, report).await
-            {
-                tracing::warn!("restoring the previous device's lighting failed: {e:#}");
-                *stash = None;
-            }
-            report(Report::Status(DeviceStatus::Connecting));
-            let (host, port, device) = &target;
-            let (c, names) =
-                tokio::time::timeout(CONNECT_TIMEOUT, connect(host, *port, device.as_deref()))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(Unreachable(format!(
-                            "OpenRGB at {host}:{port} did not answer within {}s",
-                            CONNECT_TIMEOUT.as_secs()
-                        ))
-                        .into())
-                    })?;
-            report(Report::Names(names));
-            // In `conn` before the take-over, so a take-over cut off mid-way (or failing) still
-            // leaves its saved state for `attempt` to stash.
-            let c = conn.insert(c);
-            tokio::time::timeout(CONNECT_TIMEOUT, take_over(c))
-                .await
-                .unwrap_or_else(|_| Err(anyhow!("taking over the device timed out")))?;
-            report_device(c, report);
-            c.saved = c.saved.take().map(|taken| original(stash, &target, taken));
-            report_connected(c, report);
+            connect_device(connector, (host, port, device), conn, stash, report).await?;
         }
         Command::Disconnect => {
-            let mut result = end_with_retry(conn, true, stash, report).await;
+            let mut result = end_with_retry(connector, conn, true, stash, report).await;
             *conn = None;
             if result.is_ok() {
-                result = restore_stash(stash, report).await;
+                result = restore_stash(connector, stash, report).await;
             }
             report(Report::Status(DeviceStatus::Disabled));
             result?;
         }
         Command::Apply(colors) => {
-            if let Some(c) = conn.as_ref().filter(|c| c.saved.is_some()) {
-                let colors = colors.into_iter().map(|c| Color::new(c.r, c.g, c.b));
-                tokio::time::timeout(STEP_TIMEOUT, c.controller.set_leds(colors))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(openrgb2::OpenRgbError::ProtocolError(
-                            "timed out".to_owned(),
-                        ))
-                    })
-                    .context("setting LED colours")?;
+            if let Some(c) = conn.as_mut().filter(|c| c.saved.is_some()) {
+                let colors: Vec<Color> = colors
+                    .into_iter()
+                    .map(|c| Color::new(c.r, c.g, c.b))
+                    .collect();
+                bounded(STEP_TIMEOUT, "setting LED colours", c.link.set_leds(colors)).await?;
             }
         }
         Command::End { restore, done } => {
             let work = async {
-                let mut result = end_with_retry(conn, restore, stash, report).await;
+                let mut result = end_with_retry(connector, conn, restore, stash, report).await;
                 // Quitting during the reconnect backoff: the stash is all that is left.
                 if restore && result.is_ok() {
-                    result = restore_stash(stash, report).await;
+                    result = restore_stash(connector, stash, report).await;
                 }
                 result
             };
@@ -441,122 +527,88 @@ async fn handle(
     Ok(())
 }
 
-/// Remembers the device's mode and colours, then switches it to direct control. The app drives
-/// the lighting from then on, until `End` or `Disconnect` puts the remembered state back.
-async fn take_over(c: &mut Connection) -> Result<()> {
-    c.saved = None;
-    c.controller
-        .sync_controller_data()
-        .await
-        .context("reading device state")?;
-    // `active_mode()` panics (inside openrgb2) for a device without modes.
-    if c.controller.modes().is_empty() {
-        bail!("{} reports no lighting modes.", c.controller.name());
+/// Connect: restore the previous device, then connect to `target` and take it over.
+async fn connect_device<C: Connector>(
+    connector: &C,
+    target: Target,
+    conn: &mut Option<Connection<C::Link>>,
+    stash: &mut Option<Stash>,
+    report: &impl Fn(Report),
+) -> Result<()> {
+    // Give the previous device its own lighting back before letting go of it; what cannot be
+    // restored now is stashed.
+    if let Err(e) = end_with_retry(connector, conn, true, stash, report).await {
+        tracing::warn!("restoring lighting before reconnect failed: {e:#}");
     }
-    let traits: Vec<ModeTraits<'_>> = c.controller.modes().iter().map(ModeTraits::from).collect();
-    let index = live_mode(c.controller.name(), &traits)?;
-    let mode = c.controller.active_mode().name().to_owned();
-    let colors = c.controller.colors().to_vec();
-    let live = c
-        .controller
-        .mode_iter()
-        .nth(index)
-        .ok_or_else(|| anyhow!("mode {index} vanished"))?;
-    let mut builder = live.builder();
-    // Full brightness where the mode has a brightness setting (as openrgb2's own switch does).
-    if let Err(e) = builder.set_max_brightness() {
-        tracing::debug!("mode {:?} has no brightness setting: {e}", live.name());
+    *conn = None;
+    // Another device's unrestored lighting: one bounded try before moving on.
+    if stash.as_ref().is_some_and(|s| s.target != target)
+        && let Err(e) = restore_stash(connector, stash, report).await
+    {
+        tracing::warn!("restoring the previous device's lighting failed: {e:#}");
+        *stash = None;
     }
-    // Saved before the switch, so a switch that fails or is cut off half-way can still be
-    // undone. (Apply only runs after this command, so nothing writes colours in between.)
-    tracing::info!(%mode, "saved lighting state; app drives the lighting now");
-    c.saved = Some(Saved { colors, mode });
-    tracing::debug!(mode = live.name(), "switching to the live per-LED mode");
-    builder
-        .execute(&c.controller)
+    report(Report::Status(DeviceStatus::Connecting));
+    let (link, names) = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(&target))
         .await
-        .context("switching to the live per-LED mode")?;
+        .unwrap_or_else(|_| {
+            let (host, port, _) = &target;
+            Err(NotResponding(format!(
+                "OpenRGB at {host}:{port} is not responding (no answer within {}s)",
+                CONNECT_TIMEOUT.as_secs()
+            ))
+            .into())
+        })?;
+    report(Report::Names(names));
+    // In `conn` before the take-over, so a take-over cut off mid-way (or failing) still leaves
+    // its saved state for `attempt` to stash.
+    let c = conn.insert(Connection {
+        link,
+        saved: None,
+        target: target.clone(),
+    });
+    bounded(CONNECT_TIMEOUT, "taking over the device", take_over(c)).await?;
+    report_device(c, report);
+    c.saved = c.saved.take().map(|taken| original(stash, &target, taken));
+    report_connected(c, report);
     Ok(())
 }
 
-/// Connects and picks the device to drive; also returns every device's USB ids and name.
-async fn connect(
-    host: &str,
-    port: u16,
-    device: Option<&str>,
-) -> Result<(Connection, Vec<(u16, u16, String)>)> {
-    let mut client = match OpenRgbClient::connect_to((host, port), PROTOCOL_VERSION).await {
-        Ok(c) => c,
-        // The TCP connection itself failed: nothing listens there.
-        Err(e @ openrgb2::OpenRgbError::ConnectionError { .. }) => {
-            return Err(Unreachable(format!("connecting to OpenRGB at {host}:{port}: {e}")).into());
-        }
-        Err(e) => return Err(e).with_context(|| format!("connecting to OpenRGB at {host}:{port}")),
-    };
-    client
-        .set_name(CLIENT_NAME)
-        .await
-        .context("setting client name")?;
-    let controllers = client
-        .get_all_controllers()
-        .await
-        .context("listing devices")?;
-    // First name per id wins: one USB device can appear as several OpenRGB devices. On Linux
-    // the location is a hidraw node, whose ids are read from sysfs (only for a local server:
-    // the node names a device on the machine OpenRGB runs on).
-    let local = crate::hidraw::is_local_host(host);
-    let mut names: Vec<(u16, u16, String)> = Vec::new();
-    for c in controllers.iter() {
-        let ids = match usb_ids(c.location()) {
-            (Some(vid), Some(pid)) => Some((vid, pid)),
-            _ if local => crate::hidraw::usb_ids(c.location()),
-            _ => None,
-        };
-        if let Some((vid, pid)) = ids
-            && !names.iter().any(|(v, p, _)| (*v, *p) == (vid, pid))
-        {
-            names.push((vid, pid, c.name().to_owned()));
-        }
+/// Remembers the device's mode and colours, then switches it to a live per-LED mode. The app
+/// drives the lighting from then on, until `End` or `Disconnect` puts the remembered state back.
+async fn take_over<L: Link>(c: &mut Connection<L>) -> Result<()> {
+    c.saved = None;
+    let state = c.link.read_state().await?;
+    if state.modes.is_empty() {
+        bail!("{} reports no lighting modes.", c.link.name());
     }
-    let controller = controllers
-        .into_iter()
-        .find(|c| match device {
-            Some(name) => c.name() == name,
-            None => c.device_type() == DeviceType::Keyboard,
-        })
-        .ok_or_else(|| match device {
-            Some(name) => anyhow!("No OpenRGB device named {name:?}."),
-            None => anyhow!("OpenRGB reports no keyboard."),
-        })?;
-    tracing::info!(
-        device = controller.name(),
-        leds = controller.num_leds(),
-        "openrgb connected"
-    );
-    let conn = Connection {
-        _client: client,
-        controller,
-        saved: None,
-        target: (host.to_owned(), port, device.map(str::to_owned)),
-    };
-    Ok((conn, names))
+    let index = live_mode(&c.link.name(), &state.modes)?;
+    let live = state.modes[index].name.clone();
+    // Saved before the switch, so a switch that fails or is cut off half-way can still be
+    // undone. (Apply only runs after this command, so nothing writes colours in between.)
+    tracing::info!(mode = %state.active, "saved lighting state; app drives the lighting now");
+    c.saved = Some(Saved {
+        colors: state.colors,
+        mode: state.active,
+    });
+    tracing::debug!(mode = %live, "switching to the live per-LED mode");
+    c.link.set_mode(&live, true).await
 }
 
 /// [`end`], and when restoring failed, once more over a fresh connection (the old stream may
 /// be out of sync), so the device's own lighting is not lost to one bad reply.
-async fn end_with_retry(
-    conn: &mut Option<Connection>,
+async fn end_with_retry<C: Connector>(
+    connector: &C,
+    conn: &mut Option<Connection<C::Link>>,
     restore: bool,
     stash: &mut Option<Stash>,
     report: &impl Fn(Report),
 ) -> Result<()> {
     // A stuck connection must not eat the whole quit budget; `end` keeps the saved state
     // until it succeeded, so a cut-off attempt can still be retried.
-    let first = match tokio::time::timeout(STEP_TIMEOUT, end(conn.as_mut(), restore, report)).await
-    {
-        Ok(Ok(())) => return Ok(()),
-        Ok(Err(e)) => e,
-        Err(_) => anyhow!("restoring the lighting timed out"),
+    let ended = end(conn.as_mut(), restore, report);
+    let Err(first) = bounded(STEP_TIMEOUT, "restoring the lighting", ended).await else {
+        return Ok(());
     };
     if !restore {
         return Err(first);
@@ -571,42 +623,48 @@ async fn end_with_retry(
     };
     tracing::warn!("restoring lighting failed: {first:#}; retrying over a new connection");
     *stash = Some(Stash { target, saved });
-    restore_stash(stash, report)
+    restore_stash(connector, stash, report)
         .await
-        .with_context(|| format!("{first:#}; then restoring over a new connection"))
+        .map_err(|e| e.context(format!("{first:#}; then restoring over a new connection")))
 }
 
 /// Restores a stashed lighting over a fresh connection, each step within [`STEP_TIMEOUT`].
 /// On failure the stash is kept.
-async fn restore_stash(stash: &mut Option<Stash>, report: &impl Fn(Report)) -> Result<()> {
+async fn restore_stash<C: Connector>(
+    connector: &C,
+    stash: &mut Option<Stash>,
+    report: &impl Fn(Report),
+) -> Result<()> {
     let Some(Stash { target, saved }) = stash.take() else {
         return Ok(());
     };
-    let (host, port, device) = &target;
-    let connected =
-        tokio::time::timeout(STEP_TIMEOUT, connect(host, *port, device.as_deref())).await;
-    let mut fresh = match connected {
-        Ok(Ok((fresh, _))) => fresh,
-        Ok(Err(e)) => {
+    let connecting = connector.connect(&target);
+    let link = match bounded(
+        STEP_TIMEOUT,
+        "reconnecting to restore the lighting",
+        connecting,
+    )
+    .await
+    {
+        Ok((link, _)) => link,
+        Err(e) => {
             *stash = Some(Stash { target, saved });
-            return Err(e.context("reconnecting to restore the lighting"));
-        }
-        Err(_) => {
-            *stash = Some(Stash { target, saved });
-            bail!("reconnecting to restore the lighting timed out");
+            return Err(e);
         }
     };
-    fresh.saved = Some(saved);
-    let restored = tokio::time::timeout(STEP_TIMEOUT, end(Some(&mut fresh), true, report)).await;
-    let result = match restored {
-        Ok(r) => r.context("restoring the lighting over a new connection"),
-        Err(_) => Err(anyhow!(
-            "restoring the lighting over a new connection timed out"
-        )),
+    let mut fresh = Connection {
+        link,
+        saved: Some(saved),
+        target,
     };
+    let what = "restoring the lighting over a new connection";
+    let result = bounded(STEP_TIMEOUT, what, end(Some(&mut fresh), true, report)).await;
     // `end` keeps the saved state until it succeeded.
     if let Some(saved) = fresh.saved.take() {
-        *stash = Some(Stash { target, saved });
+        *stash = Some(Stash {
+            target: fresh.target,
+            saved,
+        });
     } else {
         tracing::info!("restored the stashed lighting");
     }
@@ -615,179 +673,47 @@ async fn restore_stash(stash: &mut Option<Stash>, report: &impl Fn(Report)) -> R
 
 /// Puts the remembered lighting back (if `restore`) and forgets it. On failure the remembered
 /// state is kept, so a retry can still restore it.
-async fn end(conn: Option<&mut Connection>, restore: bool, report: &impl Fn(Report)) -> Result<()> {
+async fn end<L: Link>(
+    conn: Option<&mut Connection<L>>,
+    restore: bool,
+    report: &impl Fn(Report),
+) -> Result<()> {
     let Some(c) = conn else { return Ok(()) };
-    let Some(saved) = c.saved.as_ref() else {
+    let Some(saved) = c.saved.clone() else {
         return Ok(());
     };
     if restore {
         // Colours first, while the device is still in the app's live per-LED mode (writing
         // them there is harmless): OpenRGB keeps one colour buffer per device, and an effect
         // mode does not use or reset it, so this is the only point to put it back.
-        c.controller
-            .set_leds(saved.colors.clone())
-            .await
-            .context("restoring colours")?;
-        // Then the mode, looked up by name (the controller data was re-read and indices could
-        // drift).
-        let per_led = c
-            .controller
-            .modes()
-            .iter()
-            .find(|m| m.name() == saved.mode)
-            .is_some_and(|m| m.color_mode() == ColorMode::PerLED);
-        if let Some(m) = c.controller.mode_iter().find(|m| m.name() == saved.mode) {
-            m.builder()
-                .execute(&c.controller)
-                .await
-                .context("restoring mode")?;
+        c.link.set_leds(saved.colors.clone()).await?;
+        // Then the mode, looked up by name in freshly read data.
+        let state = c.link.read_state().await?;
+        let mode = state.modes.iter().find(|m| m.name == saved.mode);
+        if mode.is_some() {
+            c.link.set_mode(&saved.mode, false).await?;
         }
         // Some controllers reload stored colours on a mode change; a per-LED mode gets its
         // colours once more. (Never in an effect mode: that can force some devices to static.)
-        if per_led {
-            c.controller
-                .set_leds(saved.colors.clone())
-                .await
-                .context("restoring colours")?;
+        if mode.is_some_and(|m| m.per_led) {
+            c.link.set_leds(saved.colors).await?;
         }
         tracing::info!(mode = %saved.mode, "lighting restored");
     }
     c.saved = None;
-    // Re-read either way, so the UI shows what the keyboard shows now.
-    c.controller
-        .sync_controller_data()
-        .await
-        .context("reading device state")?;
     report_device(c, report);
     Ok(())
 }
 
-fn report_connected(c: &Connection, report: &impl Fn(Report)) {
+fn report_connected<L: Link>(c: &Connection<L>, report: &impl Fn(Report)) {
     report(Report::Status(DeviceStatus::Connected {
-        name: c.controller.name().to_owned(),
-        leds: c.controller.num_leds(),
+        name: c.link.name(),
+        leds: c.link.led_names().len(),
     }));
 }
 
-fn report_device(c: &Connection, report: &impl Fn(Report)) {
-    let led_names = c
-        .controller
-        .led_iter()
-        .map(|l| l.name().to_owned())
-        .collect();
-    report(Report::Device { led_names });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mode(name: &str, per_led: bool, auto_save: bool) -> ModeTraits<'_> {
-        ModeTraits {
-            name,
-            per_led,
-            auto_save,
-            animated: false,
-        }
-    }
-
-    fn saved(mode: &str) -> Saved {
-        Saved {
-            colors: vec![Color::new(1, 2, 3)],
-            mode: mode.to_owned(),
-        }
-    }
-
-    fn target(device: &str) -> Target {
-        ("127.0.0.1".to_owned(), 6742, Some(device.to_owned()))
-    }
-
-    #[test]
-    fn an_unrestored_stash_of_the_same_device_is_the_original() {
-        let mut stash = Some(Stash {
-            target: target("kbd"),
-            saved: saved("Rainbow"),
-        });
-        // After a failed restore the device shows the app's own Direct colours.
-        let got = original(&mut stash, &target("kbd"), saved("Direct"));
-        assert_eq!(got, saved("Rainbow"));
-        assert_eq!(stash, None, "used up");
-    }
-
-    #[test]
-    fn a_stash_of_another_device_is_never_overwritten() {
-        let other = Some(Stash {
-            target: target("mouse"),
-            saved: saved("Breathing"),
-        });
-        let mut stash = other.clone();
-        let got = original(&mut stash, &target("kbd"), saved("Static"));
-        assert_eq!(got, saved("Static"), "the new device's own state");
-        assert_eq!(stash, other, "kept for its own restore");
-        assert_eq!(
-            original(&mut None, &target("kbd"), saved("Static")),
-            saved("Static")
-        );
-    }
-
-    fn effect(name: &str) -> ModeTraits<'_> {
-        ModeTraits {
-            animated: true,
-            ..mode(name, true, false)
-        }
-    }
-
-    #[test]
-    fn per_led_effects_are_not_used() {
-        // MSI boards: per-LED "Breathing" and "Flashing" with speed settings.
-        let modes = [effect("Breathing"), effect("Flashing")];
-        let message = live_mode("Board", &modes)
-            .err()
-            .map_or_default(|e| e.message);
-        assert!(message.contains("only effects"), "{message}");
-        let modes = [effect("Breathing"), effect("Static")];
-        assert_eq!(
-            live_mode("Board", &modes).ok(),
-            Some(1),
-            "a still name is trusted"
-        );
-    }
-
-    #[test]
-    fn direct_wins_over_other_per_led_modes() {
-        let modes = [
-            mode("Static", true, false),
-            mode("Direct", true, false),
-            mode("Breathing", true, false),
-        ];
-        assert_eq!(live_mode("Mouse", &modes).ok(), Some(1));
-    }
-
-    #[test]
-    fn a_differently_named_per_led_mode_is_used() {
-        let modes = [
-            mode("Spectrum Cycle", false, false),
-            mode("Custom", true, false),
-        ];
-        assert_eq!(live_mode("Keyboard", &modes).ok(), Some(1));
-    }
-
-    #[test]
-    fn modes_that_save_every_change_are_refused() {
-        // The EVision 320F:505B in stock OpenRGB: per-LED only through a self-saving mode.
-        let modes = [mode("Custom", true, true), mode("Static", false, true)];
-        let err = live_mode("EVision Keyboard 320F:505B", &modes).err();
-        let message = err.map_or_default(|e| e.message);
-        assert!(message.contains("no live per-LED mode"), "{message}");
-        assert!(message.contains("\"Custom\""), "{message}");
-    }
-
-    #[test]
-    fn no_per_led_mode_at_all() {
-        let modes = [mode("Rainbow", false, false)];
-        let message = live_mode("Strip", &modes)
-            .err()
-            .map_or_default(|e| e.message);
-        assert!(message.contains("no per-LED lighting mode"), "{message}");
-    }
+fn report_device<L: Link>(c: &Connection<L>, report: &impl Fn(Report)) {
+    report(Report::Device {
+        led_names: c.link.led_names(),
+    });
 }

@@ -794,7 +794,9 @@ impl App {
     pub fn openrgb_answered(&self) -> bool {
         matches!(
             self.lock().device,
-            DeviceStatus::Connected { .. } | DeviceStatus::Unsupported { .. }
+            DeviceStatus::Connected { .. }
+                | DeviceStatus::Unsupported { .. }
+                | DeviceStatus::NotResponding { .. }
         )
     }
 
