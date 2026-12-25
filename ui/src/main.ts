@@ -51,6 +51,7 @@ interface Snapshot {
   selectedKind: DeviceKind;
   hiddenCount: number;
   showHidden: boolean;
+  locked: boolean;
   run: RunView | null;
   game: GameView | null;
   phase: "setup" | "testing";
@@ -652,6 +653,7 @@ function render(s: Snapshot): void {
   el("hint").textContent = hintText(s);
   const selected = s.devices.find((d) => d.info.id === s.selected);
   renderGame(s.game);
+  el("lock").setAttribute("aria-pressed", String(s.locked));
   renderSetup(s);
   renderDeviceList(s);
   renderCards(s);
@@ -677,7 +679,7 @@ window.addEventListener("keydown", (ev) => onKey(ev, true));
 window.addEventListener("keyup", (ev) => onKey(ev, false));
 window.addEventListener("contextmenu", (ev) => { if (current?.phase === "testing") ev.preventDefault(); });
 
-for (const [id, cmd] of [["start", "start_test"], ["stop", "stop_test"], ["reset", "reset_test"], ["reconnect", "reload"], ["reset-all", "reset_all"], ["skip", "skip_device"]] as const) {
+for (const [id, cmd] of [["lock", "toggle_lock"], ["start", "start_test"], ["stop", "stop_test"], ["reset", "reset_test"], ["reconnect", "reload"], ["reset-all", "reset_all"], ["skip", "skip_device"]] as const) {
   el(id).addEventListener("click", () => { invoke(cmd).catch(console.error); });
 }
 

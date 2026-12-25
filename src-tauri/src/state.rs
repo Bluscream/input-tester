@@ -30,7 +30,11 @@ use crate::{
 };
 use input_tester_capture::devices::{DeviceEvent, DeviceMonitor};
 use input_tester_core::device::{DeviceId, DeviceKind};
-use input_tester_core::minesweeper::{Field, Game, GameState, GameView};
+use input_tester_core::minesweeper::{Game, GameView};
+
+// Minesweeper's app side; a child module so it can use the private state.
+#[path = "game.rs"]
+mod game;
 
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Frame interval while keys fade (~30 fps; also caps the `OpenRGB` update rate).
@@ -66,6 +70,8 @@ struct Inner {
     monitor: Option<DeviceMonitor>,
     /// The device list also shows hidden devices (so they can be unhidden). Not persisted.
     show_hidden: bool,
+    /// The user's keyboard lock (header toggle). Not persisted: always off at start.
+    locked: bool,
     /// The current (or last finished) guided run over all devices.
     run: Option<Run>,
     /// The Minesweeper easter egg, while it is being played (setup screen only).
@@ -119,6 +125,8 @@ pub struct Snapshot {
     selected_kind: DeviceKind,
     hidden_count: usize,
     show_hidden: bool,
+    /// The user's keyboard lock is on.
+    locked: bool,
     run: Option<RunView>,
     game: Option<GameView>,
 }
@@ -147,6 +155,7 @@ impl App {
                     devices: Devices::new(&settings.hidden_devices),
                     monitor: None,
                     show_hidden: false,
+                    locked: false,
                     run: None,
                     game: None,
                     settings,
@@ -309,107 +318,6 @@ impl App {
         self.send(Command::Apply(colors));
     }
 
-    /// Starts Minesweeper on the keyboard, or ends it (the title's easter egg).
-    pub fn toggle_game(&self) {
-        {
-            let mut inner = self.lock();
-            if inner.phase == Phase::Testing {
-                return;
-            }
-            if inner.game.is_some() {
-                Self::end_game(&mut inner);
-            } else {
-                // The keyboard is not locked: the hook observes every key anyway, and while
-                // this window is in front the keys it also receives are ignored.
-                inner.game = Some(Self::new_game(&inner));
-                tracing::info!("minesweeper on");
-            }
-            self.push_lighting(&inner, Instant::now());
-        }
-        self.animate();
-        self.emit();
-    }
-
-    /// Starts over (fields offered again), from the mouse; any time during a game.
-    pub fn restart_game(&self) {
-        {
-            let mut inner = self.lock();
-            if inner.game.is_none() {
-                return;
-            }
-            inner.game = Some(Self::new_game(&inner));
-            self.push_lighting(&inner, Instant::now());
-        }
-        self.animate();
-        self.emit();
-    }
-
-    /// Ends the game, if one is running (exit combo, failsafe).
-    fn stop_game(&self) {
-        {
-            let mut inner = self.lock();
-            if inner.game.is_none() {
-                return;
-            }
-            Self::end_game(&mut inner);
-            self.push_lighting(&inner, Instant::now());
-        }
-        self.emit();
-    }
-
-    fn end_game(inner: &mut Inner) {
-        inner.game = None;
-        tracing::info!("minesweeper off");
-    }
-
-    /// A new game on a randomly chosen field: the main key block or the number pad.
-    fn new_game(inner: &Inner) -> Game {
-        // Seconds-and-nanos of the clock are a fine seed for an easter egg.
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1, |d| d.as_secs() ^ u64::from(d.subsec_nanos()));
-        tracing::info!("minesweeper: new game, both fields offered");
-        Game::new(&inner.session.mapping().keys, seed)
-    }
-
-    /// Feeds a key press to the game. Returns `true` if the game took it.
-    fn game_key(inner: &mut Inner, code: KeyCode, down: bool) -> bool {
-        let Some(state) = inner.game.as_ref().map(Game::state) else {
-            return false;
-        };
-        if !down {
-            return false;
-        }
-        let now = Instant::now();
-        let shift = inner
-            .session
-            .held()
-            .iter()
-            .any(|k| k.0 == "ShiftLeft" || k.0 == "ShiftRight");
-        // On the whole keyboard Esc is a cell; that game is ended with the mouse.
-        let full = inner.game.as_ref().and_then(Game::field) == Some(Field::Full);
-        match code.0 {
-            "Escape" if !full => Self::end_game(inner),
-            "Enter" | "F2" if state != GameState::Playing => {
-                inner.game = Some(Self::new_game(inner));
-            }
-            _ => {
-                tracing::debug!(key = code.0, shift, held = ?inner.session.held(), "minesweeper: move");
-                if let Some(game) = inner.game.as_mut() {
-                    let had_mines = !game.mine_keys().is_empty();
-                    game.press(code, shift, now);
-                    if !had_mines {
-                        tracing::debug!(mines = ?game.mine_keys(), "minesweeper: mines placed");
-                    }
-                    if game.state() != state {
-                        tracing::info!(state = ?game.state(), "minesweeper: game over");
-                    }
-                }
-            }
-        }
-        true
-    }
-
     /// Makes `id` the device under test with fresh progress.
     fn begin_device(&self, inner: &mut Inner, id: &DeviceId) {
         inner.devices.select(&id.0);
@@ -539,6 +447,8 @@ impl App {
             InputEvent::Key { code, down } => self.on_key(code, down),
             InputEvent::Failsafe => {
                 tracing::warn!("failsafe timeout reached; ending the test or game");
+                // The input layer has already released everything; the lock stays off.
+                self.lock().locked = false;
                 self.stop_test();
                 self.stop_game();
             }
@@ -553,7 +463,10 @@ impl App {
             InputEvent::Exit => {
                 tracing::info!("exit combo pressed");
                 let action = {
-                    let inner = self.lock();
+                    let mut inner = self.lock();
+                    // An exit combo is the escape hatch: it always releases the keyboard lock
+                    // (the input layer already disarmed).
+                    inner.locked = false;
                     (inner.phase == Phase::Testing).then_some(inner.settings.exit.action)
                 };
                 match action {
@@ -702,6 +615,41 @@ impl App {
         self.emit();
     }
 
+    /// The user's keyboard lock (header toggle): other apps get no keys while it is on; the
+    /// app's own window still does, and the hook sees every key. Never in a test (the test
+    /// arms its own blocking and gives the lock back afterwards).
+    pub fn toggle_lock(&self) {
+        {
+            let mut inner = self.lock();
+            if inner.phase == Phase::Testing {
+                return;
+            }
+            inner.locked = !inner.locked;
+            if inner.locked {
+                Self::arm_lock(&inner);
+            } else if let Some(hook) = &inner.hook {
+                hook.disarm();
+            }
+            tracing::info!(locked = inner.locked, "keyboard lock toggled");
+        }
+        self.emit();
+    }
+
+    /// Blocks the keyboard for other apps, always with the failsafe (≤ 600 s): the input layer
+    /// releases it on time whatever happens, and an exit combo releases it at once.
+    fn arm_lock(inner: &Inner) {
+        let Some(hook) = &inner.hook else { return };
+        let failsafe = Duration::from_secs(u64::from(inner.settings.input.failsafe_seconds));
+        hook.arm(
+            Blocking {
+                keyboard: true,
+                mouse: false,
+                focus_passthrough: true,
+            },
+            failsafe,
+        );
+    }
+
     pub fn stop_test(&self) {
         self.end_test();
         self.emit();
@@ -724,6 +672,10 @@ impl App {
             inner.test_id += 1; // cancels this test's failsafe timer and any pending advance
             if let Some(hook) = &inner.hook {
                 hook.disarm();
+            }
+            // Back to the user's keyboard lock, if it was on before the test.
+            if inner.locked {
+                Self::arm_lock(&inner);
             }
             inner.session.reset();
             self.push_lighting(&inner, Instant::now());
@@ -945,6 +897,7 @@ impl App {
             selected_kind: selected.info.kind,
             hidden_count: inner.devices.hidden_count(),
             show_hidden: inner.show_hidden,
+            locked: inner.locked,
             run: inner.run.as_ref().map(Run::view),
             game: inner.game.as_ref().map(|g| g.view(now)),
         }
