@@ -34,9 +34,17 @@ pub struct DeviceView {
 /// Whether hidden-list `entry` hides device `id`. An entry without a place (`usb:046d:c084`,
 /// as Windows and older versions store) hides every device with those USB ids; one with a
 /// place (`usb:046d:c084@usb-0000:00:14.0-3`, Linux) hides just that device.
+///
+/// Version 0.1.4 stored Linux devices without USB ids as `evdev:<place>`; such an entry still
+/// hides the device now listed as `<bus>@<place>`.
 pub fn hidden_matches(entry: &str, id: &str) -> bool {
-    entry == id
-        || (!entry.contains('@') && id.split_once('@').is_some_and(|(base, _)| base == entry))
+    let Some((base, place)) = id.split_once('@') else {
+        return entry == id;
+    };
+    if let Some(old_place) = entry.strip_prefix("evdev:") {
+        return !base.contains(':') && old_place == place;
+    }
+    entry == id || (!entry.contains('@') && base == entry)
 }
 
 impl Devices {
@@ -150,13 +158,22 @@ impl Devices {
 
     /// Devices shown in the list: real ones not hidden, else the fallback keyboard when no
     /// real keyboard is listed.
+    ///
+    /// The fallback stands for "keys from any keyboard". It is listed only when no keyboard is
+    /// known at all (none can be listed on this system), or when every device is hidden; a
+    /// hidden keyboard next to visible devices leaves no keyboard entry rather than a fallback
+    /// that could never receive a key.
     fn visible(&self) -> impl Iterator<Item = &DeviceState> {
-        let real = self.map.values().filter(|d| !self.is_hidden(&d.info.id));
-        let has_keyboard = self
+        let real: Vec<&DeviceState> = self
             .map
             .values()
-            .any(|d| d.info.kind == DeviceKind::Keyboard && !self.is_hidden(&d.info.id));
-        let fallback = (!has_keyboard).then_some(&self.fallback);
+            .filter(|d| !self.is_hidden(&d.info.id))
+            .collect();
+        let knows_keyboard = self
+            .map
+            .values()
+            .any(|d| d.info.kind == DeviceKind::Keyboard);
+        let fallback = (!knows_keyboard || real.is_empty()).then_some(&self.fallback);
         fallback.into_iter().chain(real)
     }
 
@@ -195,11 +212,12 @@ impl Devices {
     /// one, so pressing keys on a second keyboard does not fill in the one being tested. A
     /// source that is not listed counts, as do keys while only the fallback keyboard is shown.
     pub fn key_counts_for_selected(&self, source: &DeviceId) -> bool {
-        if self.is_hidden(source) {
-            return false;
-        }
         let selected = &self.selected().info.id;
-        selected == source || selected.0 == FALLBACK_KEYBOARD || !self.map.contains_key(source)
+        // The fallback takes every key: it only shows when nothing else can take them.
+        if selected.0 == FALLBACK_KEYBOARD {
+            return true;
+        }
+        !self.is_hidden(source) && (selected == source || !self.map.contains_key(source))
     }
 
     /// Clears progress of the selected device (keyboards use the key session instead).
@@ -379,17 +397,58 @@ mod tests {
         assert!(!hidden_matches("usb:04d9:17", linux), "no prefix matching");
     }
 
+    fn mouse_dev(id: &str) -> DeviceEvent {
+        DeviceEvent::Added {
+            info: DeviceInfo {
+                id: DeviceId(id.to_owned()),
+                kind: DeviceKind::Mouse,
+                name: "Mouse".to_owned(),
+                backend: "evdev",
+                vendor_id: None,
+                product_id: None,
+            },
+            buttons: vec!["Left"],
+            axes: Vec::new(),
+        }
+    }
+
+    fn ids(d: &Devices) -> Vec<String> {
+        d.views(false)
+            .iter()
+            .map(|v| v.state.info.id.0.clone())
+            .collect()
+    }
+
     #[test]
-    fn keys_of_hidden_devices_never_count() {
+    fn a_hidden_keyboard_leaves_no_dead_fallback() {
         let hidden = "usb:04d9:1702";
         let mut d = Devices::new(&[hidden.to_owned()]);
         d.apply(kbd(hidden, 0x04D9, 0x1702, "USB Keyboard"));
-        assert_eq!(
-            d.selected().info.id.0,
-            FALLBACK_KEYBOARD,
-            "only the fallback is shown"
-        );
+        d.apply(mouse_dev("usb:046d:c084"));
+        assert_eq!(ids(&d), ["usb:046d:c084"], "no keyboard entry at all");
         assert!(!d.key_counts_for_selected(&DeviceId(hidden.to_owned())));
+    }
+
+    #[test]
+    fn with_everything_hidden_the_fallback_takes_every_key() {
+        let hidden = "usb:04d9:1702";
+        let mut d = Devices::new(&[hidden.to_owned()]);
+        d.apply(kbd(hidden, 0x04D9, 0x1702, "USB Keyboard"));
+        assert_eq!(ids(&d), [FALLBACK_KEYBOARD]);
+        assert!(d.key_counts_for_selected(&DeviceId(hidden.to_owned())));
+    }
+
+    #[test]
+    fn old_evdev_entries_still_hide() {
+        assert!(hidden_matches(
+            "evdev:isa0060/serio0",
+            "i8042@isa0060/serio0"
+        ));
+        assert!(!hidden_matches(
+            "evdev:isa0060/serio0",
+            "usb:0001:0001@isa0060/serio0"
+        ));
+        assert!(!hidden_matches("evdev:other", "i8042@isa0060/serio0"));
     }
 
     #[test]
