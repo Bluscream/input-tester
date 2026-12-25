@@ -85,8 +85,8 @@ fn log_path() -> PathBuf {
 }
 
 /// Quits through the normal path (restore the lighting, release input) on SIGTERM, SIGINT or
-/// SIGHUP, as closing the window does. A second signal exits at once; the kernel still drops
-/// any input grab then, only the lighting stays as the app left it.
+/// SIGHUP, as closing the window does. A second signal at least [`FORCE_AFTER`] later exits at
+/// once; the kernel still drops any input grab then, only the lighting stays as the app left it.
 #[cfg(unix)]
 fn quit_on_signals(handle: tauri::AppHandle) {
     use tokio::signal::unix::{SignalKind, signal};
@@ -100,16 +100,23 @@ fn quit_on_signals(handle: tauri::AppHandle) {
             tracing::warn!("signal handlers unavailable; lighting is not restored on kill");
             return;
         };
+        let mut first: Option<std::time::Instant> = None;
         loop {
             let name = tokio::select! {
                 _ = term.recv() => "SIGTERM",
                 _ = int.recv() => "SIGINT",
                 _ = hup.recv() => "SIGHUP",
             };
-            if QUITTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                tracing::warn!(signal = name, "second signal: exiting now");
-                std::process::exit(1);
+            let now = std::time::Instant::now();
+            if let Some(first) = first {
+                if forces_exit(first, now) {
+                    tracing::warn!(signal = name, "second signal: exiting now");
+                    std::process::exit(1);
+                }
+                tracing::info!(signal = name, "signal during shutdown ignored");
+                continue;
             }
+            first = Some(now);
             tracing::info!(signal = name, "quitting: restoring lighting first");
             let handle = handle.clone();
             // `quit` waits for the lighting worker, so keep it off the async threads.
@@ -124,9 +131,14 @@ fn quit_on_signals(handle: tauri::AppHandle) {
     });
 }
 
-/// A quit signal arrived already.
-#[cfg(unix)]
-static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long after the first quit signal another one forces an immediate exit. Shorter gaps are
+/// one event delivered twice (Ctrl+C or `timeout` signal the whole process group).
+const FORCE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a quit signal at `now` should skip the orderly shutdown started at `first`.
+fn forces_exit(first: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(first) >= FORCE_AFTER
+}
 
 fn main() -> anyhow::Result<()> {
     // Release builds have no console, so the log also goes to a file (overwritten per start).
@@ -215,6 +227,20 @@ mod tests {
 
     fn os(s: &str) -> OsString {
         OsString::from(s)
+    }
+
+    #[test]
+    fn only_a_later_second_signal_forces_exit() {
+        let first = std::time::Instant::now();
+        assert!(
+            !forces_exit(first, first),
+            "a group-wide signal arrives twice at once"
+        );
+        assert!(!forces_exit(
+            first,
+            first + std::time::Duration::from_millis(300)
+        ));
+        assert!(forces_exit(first, first + FORCE_AFTER));
     }
 
     #[test]
