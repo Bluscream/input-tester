@@ -5,6 +5,7 @@ use anyhow::{Context, Result, anyhow};
 use input_tester_core::device::usb_ids;
 use openrgb2::{Color, ColorMode, Controller, DeviceType, ModeData, ModeFlag, OpenRgbClient};
 
+use super::stash::pick;
 use super::{Connector, DeviceIdent, DeviceState, Link, ModeInfo, Names, Target, Unreachable};
 
 const CLIENT_NAME: &str = "input-tester";
@@ -154,24 +155,38 @@ impl Connector for Sdk {
                 names.push((vid, pid, c.name().to_owned()));
             }
         }
+        let index = match (exact, device) {
+            // The stashed controller, also after a re-plug moved it to another location.
+            (Some(id), _) => {
+                let idents: Vec<DeviceIdent> = controllers
+                    .iter()
+                    .map(|c| DeviceIdent {
+                        name: c.name().to_owned(),
+                        location: c.location().to_owned(),
+                        serial: c.serial().to_owned(),
+                    })
+                    .collect();
+                pick(&idents, id).ok_or_else(|| {
+                    anyhow!(
+                        "The OpenRGB device {:?} at {:?} is gone.",
+                        id.name,
+                        id.location
+                    )
+                })?
+            }
+            (None, Some(name)) => controllers
+                .iter()
+                .position(|c| c.name() == name)
+                .ok_or_else(|| anyhow!("No OpenRGB device named {name:?}."))?,
+            (None, None) => controllers
+                .iter()
+                .position(|c| c.device_type() == DeviceType::Keyboard)
+                .ok_or_else(|| anyhow!("OpenRGB reports no keyboard."))?,
+        };
         let controller = controllers
             .into_iter()
-            .find(|c| match (exact, device) {
-                (Some(id), _) => {
-                    c.name() == id.name && c.location() == id.location && c.serial() == id.serial
-                }
-                (None, Some(name)) => c.name() == name,
-                (None, None) => c.device_type() == DeviceType::Keyboard,
-            })
-            .ok_or_else(|| match (exact, device) {
-                (Some(id), _) => anyhow!(
-                    "The OpenRGB device {:?} at {:?} is gone.",
-                    id.name,
-                    id.location
-                ),
-                (None, Some(name)) => anyhow!("No OpenRGB device named {name:?}."),
-                (None, None) => anyhow!("OpenRGB reports no keyboard."),
-            })?;
+            .nth(index)
+            .ok_or_else(|| anyhow!("the device list changed"))?;
         tracing::info!(
             device = controller.name(),
             leds = controller.num_leds(),

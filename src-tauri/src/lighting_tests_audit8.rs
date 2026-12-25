@@ -266,7 +266,7 @@ async fn r8_history_two_failed_first_writes_still_fine() {
 // ---- user change versus a stale stash --------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
-async fn r8_user_picks_another_mode_during_backoff_app_retakes_then_quit_returns_to_it() {
+async fn r8_known_false_keep_user_picks_another_mode_during_backoff() {
     let world = World::new();
     lock(&world).state.modes.push(mode("Static", false, false));
     let tx = session(&world).await;
@@ -277,15 +277,13 @@ async fn r8_user_picks_another_mode_during_backoff_app_retakes_then_quit_returns
     ms(1100).await;
     assert_eq!(shows(&world).0, "Direct", "lighting is still on: re-taken");
     quit(&tx).await;
-    assert_eq!(
-        shows(&world).0,
-        "Static",
-        "the user's mode is the new original"
-    );
+    // Round 10: what the reconnect reads follows a failure (OpenRGB may have restarted into a
+    // stored mode), so it is no evidence; the original comes back (documented false keep).
+    assert_eq!(shows(&world), original_state());
 }
 
 #[tokio::test(start_paused = true)]
-async fn r8_user_picks_another_mode_after_failed_disconnect_is_left_alone() {
+async fn r8_known_false_keep_user_picks_another_mode_after_a_failed_disconnect() {
     let world = World::new();
     lock(&world).state.modes.push(mode("Static", false, false));
     let tx = session(&world).await;
@@ -298,7 +296,9 @@ async fn r8_user_picks_another_mode_after_failed_disconnect_is_left_alone() {
     ms(100).await;
     lock(&world).state.active = "Static".to_owned();
     quit(&tx).await;
-    assert_eq!(shows(&world), ("Static".to_owned(), vec![APP; 3]));
+    // Round 10: seen over a fresh connection after a failure, so no evidence; the original comes
+    // back (documented false keep).
+    assert_eq!(shows(&world), original_state());
 }
 
 /// The user puts the original mode back by hand; the buffer still holds the app's frame.
@@ -446,7 +446,8 @@ async fn r8_retry_counts_attempts_within_budget() {
     let used = 100 - lock(&world).fail_set_leds;
     println!("R8 attempts: End took {took:?}, {used} failed writes (1 live + fresh ones)");
     assert!(took <= END_BUDGET + Duration::from_millis(50), "{took:?}");
-    assert_eq!(used, 5, "1 live + 1 in end_with_retry + 3 in the loop");
+    // Round 10: 1 live + 1 in end_with_retry + 9 retries (0.25 s, then every 0.5 s to 4.25 s).
+    assert_eq!(used, 11, "attempts until the budget cannot fit another");
 }
 
 /// A quit's restore attempts are spread over the budget (250 ms, 1 s, 2 s apart), so an
@@ -470,13 +471,11 @@ async fn r8_quit_retries_are_spread_over_the_budget() {
     let at = lock(&world).connects.clone();
     assert_eq!(at.len(), 4, "{at:?}");
     let gaps: Vec<Duration> = at.windows(2).map(|w| w[1] - w[0]).collect();
+    // Round 10: the first retry 250 ms in, then one every 500 ms (or when the previous one
+    // ended), until the budget cannot fit another.
     assert!(gaps[0] >= Duration::from_millis(250), "{gaps:?}");
-    assert!(gaps[1] >= Duration::from_secs(1), "{gaps:?}");
-    // Round 9: the next planned point (3.25 s) would leave too little room, so the last attempt
-    // starts at the reserve point instead: the budget minus room to connect and restore.
-    assert_eq!(
-        at[3] - at[0],
-        END_BUDGET.saturating_sub(ATTEMPT_RESERVE),
+    assert!(
+        gaps[1..].iter().all(|g| *g >= Duration::from_millis(500)),
         "{gaps:?}"
     );
     assert!(took <= END_BUDGET, "{took:?}");

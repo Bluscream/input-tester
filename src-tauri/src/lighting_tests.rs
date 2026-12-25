@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::stash::TRACE_FRAMES;
+use super::stash::{TRACE_FRAMES, fit, pick, user_switched_mode};
 use super::*;
 
 fn mode(name: &str, per_led: bool, auto_save: bool) -> ModeInfo {
@@ -37,66 +37,67 @@ fn trace() -> Trace {
     t
 }
 
+fn ident(name: &str, location: &str) -> DeviceIdent {
+    DeviceIdent {
+        name: name.to_owned(),
+        location: location.to_owned(),
+        serial: String::new(),
+    }
+}
+
 fn stash_of(device: &str, mode: &str) -> Stash {
     Stash {
-        target: target(device),
-        device: DeviceIdent::default(),
+        server: ("127.0.0.1".to_owned(), 6742),
+        device: ident(device, "HID: /dev/hidraw1"),
         saved: saved(mode),
         trace: trace(),
     }
 }
 
+/// What the device shows now: `active` with `colors`, its modes Direct, Rainbow, Static.
+fn showing(active: &str, colors: &[Color]) -> DeviceState {
+    DeviceState {
+        modes: vec![
+            mode("Direct", true, false),
+            effect("Rainbow"),
+            mode("Static", false, false),
+        ],
+        active: active.to_owned(),
+        colors: colors.to_vec(),
+    }
+}
+
 #[test]
-fn a_stash_is_dropped_only_on_evidence_of_a_user_change() {
-    let stash = stash_of("kbd", "Rainbow");
+fn only_a_mode_switch_on_the_live_connection_is_a_user_change() {
+    let (saved, t) = (saved("Rainbow"), trace());
+    let switched =
+        |active: &str, colors: &[Color]| user_switched_mode(&saved, &t, &showing(active, colors));
     let red = [Color::new(200, 0, 0)];
     // Evidence: another mode while the buffer still shows the app's frame (or the original).
+    assert!(switched("Static", &red), "the user picked Static");
+    assert!(switched("Static", &[Color::new(1, 2, 3)]));
+    // No evidence: a blank or foreign buffer, a known mode, a changed LED count.
+    assert!(!switched("Static", &[Color::new(0, 0, 0)]));
+    assert!(!switched("Static", &[Color::new(9, 60, 9)]));
     assert!(
-        !stash.still_ours("Static", &red, None),
-        "the user picked Static"
+        !switched("Direct", &[Color::new(7, 7, 7)]),
+        "colours in the live mode: false keep"
     );
-    assert!(!stash.still_ours("Static", &[Color::new(1, 2, 3)], None));
-    // No evidence: a fresh buffer in an unknown mode is a restart into a stored mode.
-    assert!(stash.still_ours("Color Wheel", &[Color::new(0, 0, 0)], None));
-    assert!(stash.still_ours("Color Wheel", &[Color::new(9, 60, 9)], None));
-    // No evidence: known modes, any colours (documented false keeps included).
+    assert!(!switched("Rainbow", &red), "the original mode");
     assert!(
-        stash.still_ours("Direct", &red, None),
-        "the app's last frame"
+        !switched("Static", &[Color::new(200, 0, 0); 2]),
+        "another LED count"
     );
-    assert!(
-        stash.still_ours("Direct", &[Color::new(7, 7, 7)], None),
-        "false keep"
-    );
-    assert!(stash.still_ours("Rainbow", &red, None), "the original mode");
-    assert!(
-        stash.still_ours("Static", &red, Some("Static")),
-        "the default mode"
-    );
-    // No evidence: a changed LED count (restarted or reconfigured).
-    assert!(stash.still_ours("Static", &[Color::new(200, 0, 0); 2], None));
-    // On a reconnect, a user's mode change wins over the stash.
-    let mut stale = Some(stash);
-    let now = Saved {
-        colors: red.to_vec(),
-        mode: "Static".to_owned(),
-    };
-    assert_eq!(
-        original(&mut stale, &target("kbd"), now.clone()),
-        (now, None)
-    );
-    assert_eq!(stale, None, "the stale stash is gone");
 }
 
 #[test]
 fn quantised_colours_still_match_the_app_frame() {
     // A 4-bit channel truncated: 203 reads back as 192 (off by 11).
-    let stash = stash_of("kbd", "Rainbow");
-    let mut t = stash.trace.clone();
+    let mut t = trace();
     t.wrote(&[Color::new(203, 0, 0)]);
-    let stash = Stash { trace: t, ..stash };
+    let now = showing("Static", &[Color::new(192, 0, 0)]);
     assert!(
-        !stash.still_ours("Static", &[Color::new(192, 0, 0)], None),
+        user_switched_mode(&saved("Rainbow"), &t, &now),
         "still the app's frame"
     );
 }
@@ -166,30 +167,66 @@ fn target(device: &str) -> Target {
 // ---- pure rules ---------------------------------------------------------------------------
 
 #[test]
-fn an_unrestored_stash_of_the_same_device_is_the_original() {
-    let mut stash = Some(stash_of("kbd", "Rainbow"));
-    // After a failed restore the device shows the app's own Direct colours.
-    let (got, inherited) = original(&mut stash, &target("kbd"), saved("Direct"));
-    assert_eq!(got, saved("Rainbow"));
-    assert_eq!(
-        inherited,
-        Some(trace()),
-        "with the frames the device still shows"
+fn a_controller_adopts_only_its_own_stash() {
+    let mut stashes = Stashes::default();
+    stashes.put(stash_of("kbd", "Rainbow"));
+    let other = stash_of("mouse", "Breathing");
+    stashes.put(other.clone());
+    // Another controller (a different first keyboard after a restart) adopts nothing.
+    let stranger = (
+        ("127.0.0.1".to_owned(), 6742),
+        ident("Other Keyboard", "HID: /dev/hidraw7"),
     );
-    assert_eq!(stash, None, "used up");
+    assert_eq!(
+        adopt(&mut stashes, &stranger, saved("Static")),
+        (saved("Static"), None)
+    );
+    // The same controller adopts its own, with the frames the device still shows.
+    let (got, inherited) = adopt(&mut stashes, &stash_of("kbd", "x").key(), saved("Direct"));
+    assert_eq!(got, saved("Rainbow"));
+    assert_eq!(inherited, Some(trace()));
+    assert_eq!(
+        stashes.keys(),
+        [other.key()],
+        "the other controller's stash stays pending"
+    );
 }
 
 #[test]
-fn a_stash_of_another_device_is_never_overwritten() {
-    let other = Some(stash_of("mouse", "Breathing"));
-    let mut stash = other.clone();
-    let (got, _) = original(&mut stash, &target("kbd"), saved("Static"));
-    assert_eq!(got, saved("Static"), "the new device's own state");
-    assert_eq!(stash, other, "kept for its own restore");
+fn an_older_stash_of_a_controller_is_never_overwritten() {
+    let mut stashes = Stashes::default();
+    stashes.put(stash_of("kbd", "Rainbow"));
+    stashes.put(stash_of("kbd", "Direct")); // the app's own state, read after a failed restore
+    let key = stash_of("kbd", "x").key();
     assert_eq!(
-        original(&mut None, &target("kbd"), saved("Static")),
-        (saved("Static"), None)
+        stashes.get(&key).map(|s| s.saved.mode.as_str()),
+        Some("Rainbow")
     );
+}
+
+#[test]
+fn a_replugged_controller_is_found_by_name_and_serial() {
+    let a = DeviceIdent {
+        serial: "SN1".to_owned(),
+        ..ident("Keyboard", "HID: /dev/hidraw1")
+    };
+    let moved = DeviceIdent {
+        location: "HID: /dev/hidraw4".to_owned(),
+        ..a.clone()
+    };
+    let other = ident("Mouse", "HID: /dev/hidraw2");
+    assert_eq!(pick(&[other.clone(), a.clone()], &a), Some(1), "exact");
+    assert_eq!(
+        pick(&[other.clone(), moved.clone()], &a),
+        Some(1),
+        "re-plugged"
+    );
+    let twin = DeviceIdent {
+        location: "HID: /dev/hidraw9".to_owned(),
+        ..moved.clone()
+    };
+    assert_eq!(pick(&[moved, twin], &a), None, "two candidates: ambiguous");
+    assert_eq!(pick(&[other], &a), None, "gone");
 }
 
 #[test]
@@ -418,7 +455,11 @@ impl Connector for Fake {
     ) -> Result<(FakeLink, Names)> {
         // The exact controller if asked for, else the first keyboard (lowest rank).
         let picked = match exact {
-            Some(id) => self.0.iter().find(|w| &lock(w).ident == id),
+            Some(id) => {
+                let idents: Vec<DeviceIdent> =
+                    self.0.iter().map(|w| lock(w).ident.clone()).collect();
+                pick(&idents, id).and_then(|i| self.0.get(i))
+            }
             None => self.0.iter().min_by_key(|w| lock(w).rank),
         };
         let world = Arc::clone(picked.ok_or_else(|| anyhow!("no such device"))?);
@@ -738,6 +779,8 @@ async fn commands_behind_an_in_flight_connect_run_after_it() {
 
 #[path = "lighting_tests_audit.rs"]
 mod audit;
+#[path = "lighting_tests_audit10.rs"]
+mod audit10;
 #[path = "lighting_tests_audit8.rs"]
 mod audit8;
 #[path = "lighting_tests_audit9.rs"]
