@@ -482,13 +482,31 @@ function renderSetup(s: Snapshot): void {
 
 /** Built once: snapshots arrive many times a second, and replacing a button between press
  *  and release swallows the click. */
-const gameText = make("span");
+const gameText = make("div", "gs-info");
 const gameButtons = {
   pause: action("⏸ Pause", () => { call("toggle_pause"); }),
   restart: action("New game", () => { call("restart_game"); }),
   quit: action("Quit", () => { call("toggle_game"); }),
 };
-el("game-status").append(gameText, ...Object.values(gameButtons));
+const gameActions = make("div", "gs-actions");
+gameActions.append(...Object.values(gameButtons));
+el("game-status").append(gameText, gameActions);
+
+/** Inline pieces of the game bar: plain text, a key cap, a stat chip, or a dim hint. */
+type Piece = string | { key: string } | { chip: string } | { hint: (string | { key: string })[] };
+
+function piece(p: Piece): Node {
+  if (typeof p === "string") return document.createTextNode(p);
+  if ("key" in p) return make("kbd", "", p.key);
+  if ("chip" in p) return make("span", "gs-chip", p.chip);
+  const hint = make("span", "gs-hint");
+  hint.append(...p.hint.map(piece));
+  return hint;
+}
+
+function gameLine(...pieces: Piece[]): void {
+  gameText.replaceChildren(...pieces.map(piece));
+}
 
 /** The 💣 emoji as PNG bytes, drawn with the webview's colour-emoji font. */
 function bombPng(): Promise<number[]> {
@@ -539,20 +557,26 @@ function renderGame(g: GameView | null): void {
   gameButtons.pause.hidden = g.field === null || (g.state !== "playing" && !g.paused);
   gameButtons.pause.textContent = g.paused ? "▶ Resume" : "⏸ Pause";
   if (g.paused) {
-    gameText.textContent = `⏸ Paused   ·   keys go to other apps, the field is kept   ·   ${g.seconds}s`;
+    gameLine("⏸ Paused", { chip: `⏱ ${g.seconds}s` }, { hint: ["keys go to other apps; the field is kept"] });
     return;
   }
   if (g.field === null) {
-    gameText.textContent =
-      "First key decides: main block, number pad, or Ins / Home / PgUp / Del / End / PgDn for the whole keyboard   ·   Esc: quit";
+    gameLine(
+      "Press a key to pick the field:",
+      { chip: "main block" },
+      { chip: "number pad" },
+      { chip: "Ins – PgDn → whole keyboard" },
+      { hint: [{ key: "Esc" }, " quit"] },
+    );
     return;
   }
-  const face = g.state === "won" ? "😎 You win!   ·   " : g.state === "lost" ? "💥 Boom!   ·   " : "";
-  const field = { main: "main block", numpad: "number pad", full: "whole keyboard" }[g.field];
-  const end = g.state === "playing" ? "" : "   ·   Enter: new game";
-  const quit = g.field === "full" ? "" : "   ·   Esc: quit";
-  gameText.textContent =
-    `${face}${field}   ·   mines left ${g.minesLeft}   ·   ${g.seconds}s   ·   key: reveal   ·   Shift+key: flag${end}${quit}`;
+  const field = { main: "Main block", numpad: "Number pad", full: "Whole keyboard" }[g.field];
+  const title = g.state === "won" ? "😎 You win!" : g.state === "lost" ? "💥 Boom!" : field;
+  const hint: (string | { key: string })[] = g.state === "playing"
+    ? ["key reveals · ", { key: "Shift" }, " + key flags"]
+    : [{ key: "Enter" }, " new game"];
+  if (g.field !== "full") hint.push(" · ", { key: "Esc" }, " quit");
+  gameLine(title, { chip: `💣 ${g.minesLeft}` }, { chip: `⏱ ${g.seconds}s` }, { hint });
 }
 
 el("app-title").addEventListener("click", () => {

@@ -190,9 +190,19 @@ body[data-phase="testing"] .devices { display: none; }
 /* minesweeper easter egg */
 #app-title { cursor: pointer; user-select: none; }
 .game-status {
-  margin: 0 0 10px; padding: 8px 12px; border-radius: 8px; font-weight: 600; text-align: center;
+  margin: 0 0 10px; padding: 6px 8px 6px 14px; border-radius: 8px; font-weight: 600;
   background: linear-gradient(90deg, #1e3a8a, #6d28d9); color: #fff;
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
 }
+.game-status[hidden] { display: none; }
+.gs-info { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: 1; min-width: 0; }
+.gs-chip { background: rgb(255 255 255 / 0.16); padding: 2px 9px; border-radius: 999px; font-size: 12px; white-space: nowrap; }
+.gs-hint { font-size: 12px; font-weight: 500; opacity: 0.8; white-space: nowrap; }
+.game-status kbd {
+  font: 600 11px ui-monospace, monospace; padding: 1px 5px; border-radius: 4px;
+  border: 1px solid rgb(255 255 255 / 0.45); border-bottom-width: 2px; background: rgb(0 0 0 / 0.2);
+}
+.gs-actions { display: flex; gap: 6px; margin-left: auto; }
 .game-status[data-state="won"] {
   background: linear-gradient(90deg, #ef4444, #f59e0b, #22c55e, #3b82f6, #a855f7);
   background-size: 300% 100%; animation: rainbow 2s linear infinite;
@@ -208,7 +218,7 @@ body.playing-game .legend, body.playing-game #unmapped { display: none; }
 .logo.bomb { font-size: 20px; line-height: 24px; text-align: center; }
 /* Toggle buttons fill with colour while on. */
 button.toggle[aria-pressed="true"] { background: #b45309; border-color: #b45309; color: #fff; }
-.game-status button { margin-left: 12px; padding: 2px 10px; font-size: 12px; vertical-align: middle; }
+.game-status button { padding: 3px 10px; font-size: 12px; }
 /* OpenRGB missing / not running */
 .setup-banner { background: var(--panel); border: 1px solid #b45309; border-radius: 10px; padding: 10px 16px; margin-bottom: 16px; }
 .setup-banner p { margin: 0 0 8px; }
