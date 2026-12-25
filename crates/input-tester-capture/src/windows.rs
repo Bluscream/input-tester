@@ -146,7 +146,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let down = info.flags & LLKHF_UP == 0;
         let extended = info.flags & LLKHF_EXTENDED != 0;
         let key = input_tester_core::keys::from_windows(info.vkCode, info.scanCode, extended);
-        let mut swallow = SHARED.on_key(key.map(|k| k.code), down);
+        let mut swallow = SHARED.on_key(key.map(|k| k.code), down, None);
         // Ordinary keys may go to our own focused window (which ignores them); system shortcuts
         // and keys the tester does not know (media, volume) stay swallowed.
         if swallow

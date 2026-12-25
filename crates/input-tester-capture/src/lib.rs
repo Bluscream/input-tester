@@ -27,6 +27,7 @@ pub mod devices;
 use input_tester_core::{
     KeyCode,
     combo::{Combo, ComboDetector, ExitCombos},
+    device::DeviceId,
 };
 
 #[cfg(windows)]
@@ -44,11 +45,14 @@ mod unsupported;
 #[cfg(not(any(windows, target_os = "linux")))]
 use unsupported as backend;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputEvent {
     Key {
         code: KeyCode,
         down: bool,
+        /// The listed device the key came from, where the backend can tell (Linux evdev reads
+        /// each device separately; the Windows hook and remapper output cannot be attributed).
+        source: Option<DeviceId>,
     },
     /// An enabled exit combo was pressed during a test.
     Exit,
@@ -151,7 +155,7 @@ impl Shared {
         not(any(windows, target_os = "linux")),
         expect(dead_code, reason = "only real hook backends deliver events")
     )]
-    fn on_key(&self, code: Option<KeyCode>, down: bool) -> bool {
+    fn on_key(&self, code: Option<KeyCode>, down: bool, source: Option<&DeviceId>) -> bool {
         self.check_failsafe();
         let armed = self.armed.load(Ordering::SeqCst);
         let combo = if armed {
@@ -172,7 +176,11 @@ impl Shared {
             self.disarm();
         }
         if let Some(code) = code {
-            self.send(InputEvent::Key { code, down });
+            self.send(InputEvent::Key {
+                code,
+                down,
+                source: source.cloned(),
+            });
         }
         match combo {
             Some(Combo::Exit) => self.send(InputEvent::Exit),

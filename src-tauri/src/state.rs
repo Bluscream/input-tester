@@ -451,7 +451,13 @@ impl App {
     fn on_input(&self, event: InputEvent) {
         tracing::debug!(?event, "input");
         match event {
-            InputEvent::Key { code, down } => self.on_key(code, down),
+            InputEvent::Key { code, down, source } => {
+                let counts =
+                    source.is_none_or(|id| self.lock().devices.key_counts_for_selected(&id));
+                if counts {
+                    self.on_key(code, down);
+                }
+            }
             InputEvent::Failsafe => {
                 tracing::warn!("failsafe timeout reached; releasing input");
                 self.release_all();

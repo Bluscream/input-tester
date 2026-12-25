@@ -6,7 +6,10 @@
 //!   HID wheels and joysticks; Linux: evdev).
 //! - Windows Xbox pads: `XInput` (Windows.Gaming.Input delivered no readings for them).
 //! - Windows keyboards and mice: Raw Input (device list, hotplug, per-mouse events).
+//! - Linux keyboards and mice: the evdev input backend (device list, hotplug, per-mouse events).
 
+#[cfg(target_os = "linux")]
+pub(crate) mod evdev;
 mod gamepads;
 #[cfg(windows)]
 mod raw_input;
@@ -27,6 +30,9 @@ pub enum DeviceEvent {
     },
     Removed(DeviceId),
     Input(DeviceId, ControlEvent),
+    /// Mouse input from a device that is not listed (a remapper's virtual device re-emitting a
+    /// grabbed real mouse): it counts for the selected device if that is a mouse.
+    Unattributed(ControlEvent),
 }
 
 /// Running device monitors. Dropping it stops them.
@@ -36,11 +42,16 @@ pub struct DeviceMonitor {
     _raw: Option<raw_input::Monitor>,
     #[cfg(windows)]
     _xinput: xinput::Monitor,
+    #[cfg(target_os = "linux")]
+    _evdev: evdev::Monitor,
 }
 
 impl DeviceMonitor {
     /// Starts every monitor available on this platform. A monitor that fails to start is
     /// logged and skipped; the others still run.
+    ///
+    /// On Linux, keyboards and mice come from the input hook's evdev readers, so they are only
+    /// listed while the hook runs (not in webview capture mode).
     #[must_use]
     pub fn start(sink: &Sender<DeviceEvent>) -> Self {
         Self {
@@ -51,6 +62,8 @@ impl DeviceMonitor {
                 .ok(),
             #[cfg(windows)]
             _xinput: xinput::Monitor::start(sink.clone()),
+            #[cfg(target_os = "linux")]
+            _evdev: evdev::Monitor::start(sink.clone()),
         }
     }
 }

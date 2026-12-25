@@ -21,7 +21,9 @@ use futures_util::StreamExt;
 use inotify::{Inotify, WatchMask};
 use tokio::sync::watch;
 
-use crate::{Blocking, InputError, SHARED};
+use input_tester_core::device::DeviceId;
+
+use crate::{Blocking, InputError, SHARED, devices::evdev as listed};
 
 pub(crate) const NAME: &str = "linux-evdev";
 
@@ -80,11 +82,14 @@ impl Ctx {
         {
             return;
         }
+        let node = describe(&dev, kind);
+        let source = listed::node_added(&path, &node);
         tracing::info!(
             path = %path.display(),
-            name = dev.name().unwrap_or("?"),
+            name = %node.name,
             keyboard = kind.keyboard,
             mouse = kind.mouse,
+            device = source.as_ref().map_or("virtual", |id| id.0.as_str()),
             "evdev device"
         );
         tokio::spawn(
@@ -92,6 +97,7 @@ impl Ctx {
                 path,
                 dev,
                 kind,
+                source,
                 ctx: self.clone(),
             }
             .run(),
@@ -99,8 +105,23 @@ impl Ctx {
     }
 }
 
+/// What the device list needs to know about a node.
+fn describe(dev: &Device, kind: Kind) -> listed::Node {
+    let id = dev.input_id();
+    listed::Node {
+        name: dev.name().unwrap_or_default().to_owned(),
+        phys: dev.physical_path().unwrap_or_default().to_owned(),
+        bus: id.bus_type().0,
+        vendor: id.vendor(),
+        product: id.product(),
+        keyboard: kind.keyboard,
+        mouse: kind.mouse,
+    }
+}
+
 pub(crate) struct Hook {
     changed: Arc<watch::Sender<()>>,
+    open: Arc<Mutex<HashSet<PathBuf>>>,
     stop: watch::Sender<bool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -128,10 +149,11 @@ impl Hook {
 
         let changed = Arc::new(watch::channel(()).0);
         let (stop, stop_rx) = watch::channel(false);
+        let open: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
         let ctx = Ctx {
             changed: Arc::clone(&changed),
             stop: stop_rx,
-            open: Arc::default(),
+            open: Arc::clone(&open),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -151,6 +173,7 @@ impl Hook {
             .map_err(|e| InputError::Install(e.to_string()))?;
         Ok(Self {
             changed,
+            open,
             stop,
             thread: Some(thread),
         })
@@ -174,6 +197,11 @@ impl Hook {
             && thread.join().is_err()
         {
             tracing::error!("evdev thread panicked");
+        }
+        // Dropping the runtime cancelled the device tasks before their own cleanup ran.
+        let open = std::mem::take(&mut *self.open.lock().unwrap_or_else(PoisonError::into_inner));
+        for path in open {
+            listed::node_removed(&path);
         }
     }
 }
@@ -222,6 +250,8 @@ struct DeviceTask {
     path: PathBuf,
     dev: Device,
     kind: Kind,
+    /// The listed device this node belongs to; `None` for virtual nodes.
+    source: Option<DeviceId>,
     ctx: Ctx,
 }
 
@@ -231,6 +261,7 @@ impl DeviceTask {
             path,
             dev,
             kind,
+            source,
             ctx,
         } = self;
         let mut stream = match dev.into_event_stream() {
@@ -241,6 +272,7 @@ impl DeviceTask {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&path);
+                listed::node_removed(&path);
                 return;
             }
         };
@@ -262,9 +294,15 @@ impl DeviceTask {
                     if kind.keyboard && event.event_type() == EventType::KEY {
                         let key = input_tester_core::keys::from_evdev(event.code());
                         // value: 0 = release, 1 = press, 2 = auto-repeat.
-                        SHARED.on_key(key.map(|k| k.code), event.value() != 0);
+                        SHARED.on_key(key.map(|k| k.code), event.value() != 0, source.as_ref());
                     } else {
                         SHARED.check_failsafe();
+                    }
+                    if kind.mouse
+                        && let Some(control) =
+                            listed::mouse_event(event.event_type().0, event.code(), event.value())
+                    {
+                        listed::node_input(source.as_ref(), control);
                     }
                     if SHARED.blocking() != before {
                         // Exit combo or failsafe: release the other devices too.
@@ -281,6 +319,7 @@ impl DeviceTask {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&path);
+        listed::node_removed(&path);
         // A fast replug can recreate the node before this slot was freed, so its CREATE was
         // dropped as a duplicate; pick it up here instead.
         if !*ctx.stop.borrow()

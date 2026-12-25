@@ -111,6 +111,16 @@ impl Devices {
                 tracing::info!(id = %id.0, "device removed");
                 self.map.remove(&id).is_some()
             }
+            DeviceEvent::Unattributed(input) => {
+                let id = self.selected().info.id.clone();
+                match self.map.get_mut(&id) {
+                    Some(dev) if dev.info.kind == DeviceKind::Mouse => {
+                        dev.apply(input);
+                        true
+                    }
+                    _ => false,
+                }
+            }
             DeviceEvent::Input(id, input) => match self.map.get_mut(&id) {
                 // Mouse motion is far too frequent to log; everything else is useful.
                 Some(dev) => {
@@ -167,6 +177,16 @@ impl Devices {
             .or_else(|| visible.first())
             .copied()
             .unwrap_or(&self.fallback)
+    }
+
+    /// Whether a key from the listed device `source` counts for the device under test.
+    ///
+    /// Keys of other listed devices are ignored, so pressing keys on a second keyboard does
+    /// not fill in the one being tested. An unknown source (not listed, e.g. hidden) counts,
+    /// as do keys while only the fallback keyboard is shown.
+    pub fn key_counts_for_selected(&self, source: &DeviceId) -> bool {
+        let selected = &self.selected().info.id;
+        selected == source || selected.0 == FALLBACK_KEYBOARD || !self.map.contains_key(source)
     }
 
     /// Clears progress of the selected device (keyboards use the key session instead).
@@ -275,6 +295,62 @@ mod tests {
         );
         assert!(d.select("usb:04d9:1702"));
         assert_eq!(d.selected().info.name, "USB Keyboard");
+    }
+
+    fn mouse(id: &str) -> DeviceEvent {
+        DeviceEvent::Added {
+            info: DeviceInfo {
+                id: DeviceId(id.to_owned()),
+                kind: DeviceKind::Mouse,
+                name: "Mouse".to_owned(),
+                backend: "evdev",
+                vendor_id: None,
+                product_id: None,
+            },
+            buttons: vec!["Left"],
+            axes: Vec::new(),
+        }
+    }
+
+    fn left_click() -> ControlEvent {
+        ControlEvent::Button {
+            name: "Left".to_owned(),
+            pressed: true,
+            value: 1.0,
+        }
+    }
+
+    #[test]
+    fn keys_count_only_for_the_selected_keyboard() {
+        let mut d = Devices::new(&[]);
+        let any = DeviceId("usb:9999:0001".to_owned());
+        assert!(
+            d.key_counts_for_selected(&any),
+            "fallback keyboard takes every key"
+        );
+        d.apply(kbd("usb:04d9:1702", 0x04D9, 0x1702, "USB Keyboard"));
+        d.apply(kbd("usb:320f:505b", 0x320F, 0x505B, "RGB Keyboard"));
+        assert!(d.select("usb:320f:505b"));
+        assert!(d.key_counts_for_selected(&DeviceId("usb:320f:505b".to_owned())));
+        assert!(!d.key_counts_for_selected(&DeviceId("usb:04d9:1702".to_owned())));
+        assert!(
+            d.key_counts_for_selected(&any),
+            "unlisted sources still count"
+        );
+    }
+
+    #[test]
+    fn unattributed_input_goes_to_a_selected_mouse_only() {
+        let mut d = Devices::new(&[]);
+        d.apply(kbd("usb:320f:505b", 0x320F, 0x505B, "RGB Keyboard"));
+        d.apply(mouse("usb:046d:c084"));
+        assert!(
+            !d.apply(DeviceEvent::Unattributed(left_click())),
+            "a keyboard is selected"
+        );
+        assert!(d.select("usb:046d:c084"));
+        assert!(d.apply(DeviceEvent::Unattributed(left_click())));
+        assert_eq!(d.selected().progress().0, 1);
     }
 
     #[test]
