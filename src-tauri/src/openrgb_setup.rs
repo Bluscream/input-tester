@@ -181,15 +181,80 @@ fn is_program(path: &Path) -> bool {
 /// The systemd user unit `start` prefers when it exists.
 const SYSTEMD_UNIT: &str = "openrgb.service";
 
-/// Whether the user's systemd instance has an `openrgb.service` unit.
+/// What `systemctl --user show -p LoadState,ActiveState,SubState,NRestarts` says about a unit.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct UnitState {
+    load: String,
+    active: String,
+    sub: String,
+    restarts: u32,
+}
+
+impl UnitState {
+    /// Parses `Key=value` lines; unknown keys are ignored, missing ones stay empty.
+    fn parse(show: &str) -> Self {
+        let mut state = Self::default();
+        for (key, value) in show.lines().filter_map(|l| l.split_once('=')) {
+            let value = value.trim();
+            match key.trim() {
+                "LoadState" => value.clone_into(&mut state.load),
+                "ActiveState" => value.clone_into(&mut state.active),
+                "SubState" => value.clone_into(&mut state.sub),
+                "NRestarts" => state.restarts = value.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        state
+    }
+
+    /// The unit exists and may be started: loaded, not masked or missing.
+    fn usable(&self) -> bool {
+        self.load == "loaded"
+    }
+
+    /// Why the unit is not coming up, judged against its restart count when Start began; `None`
+    /// while it runs or is (re)starting for the first time.
+    fn down(&self, restarts_at_start: u32) -> Option<String> {
+        let journal = "see `journalctl --user -u openrgb` for why";
+        match self.active.as_str() {
+            "failed" => Some(format!("{SYSTEMD_UNIT} failed; {journal}.")),
+            "inactive" => Some(format!("{SYSTEMD_UNIT} stopped; {journal}.")),
+            // With Restart=on-failure a crashing unit cycles through "activating": restarts
+            // since Start began mean it keeps dying.
+            _ if self.restarts > restarts_at_start => Some(format!(
+                "{SYSTEMD_UNIT} keeps crashing ({} restarts); {journal}.",
+                self.restarts - restarts_at_start
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// The current state of the user's `openrgb.service`; `None` without systemd.
+fn unit_state() -> Option<UnitState> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let out = Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "-p",
+            "LoadState,ActiveState,SubState,NRestarts",
+            SYSTEMD_UNIT,
+        ])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| UnitState::parse(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Whether the user's systemd instance has a usable `openrgb.service` (a masked or missing
+/// unit counts as absent, so Start falls back to the program).
 fn systemd_unit() -> bool {
-    cfg!(target_os = "linux")
-        && Command::new("systemctl")
-            .args(["--user", "cat", SYSTEMD_UNIT])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+    unit_state().is_some_and(|u| u.usable())
 }
 
 /// The first executable `OpenRGB` `AppImage` in `dirs`, by file name order.
@@ -309,6 +374,7 @@ pub fn start(addr: SocketAddr) -> Result<(), String> {
     if systemd_unit() {
         // The user's own unit knows how OpenRGB should run (its arguments, environment).
         tracing::info!(unit = SYSTEMD_UNIT, "starting OpenRGB through systemd");
+        let restarts_at_start = unit_state().map_or(0, |u| u.restarts);
         let status = Command::new("systemctl")
             .args(["--user", "start", SYSTEMD_UNIT])
             .status()
@@ -318,7 +384,7 @@ pub fn start(addr: SocketAddr) -> Result<(), String> {
                 "systemctl --user start {SYSTEMD_UNIT} failed ({status})"
             ));
         }
-        return wait_for(addr, unit_failed);
+        return wait_for(addr, || unit_state()?.down(restarts_at_start));
     }
     // A fixed program and one fixed argument: nothing passes through a shell.
     let mut cmd = launch_command().ok_or("OpenRGB was not found")?;
@@ -341,21 +407,6 @@ pub fn start(addr: SocketAddr) -> Result<(), String> {
         let exited = child.try_wait().ok().flatten()?;
         Some(format!("OpenRGB exited right away ({exited})."))
     })
-}
-
-/// Whether `systemctl is-active` output means the unit is down (not running or starting).
-fn unit_down(is_active: &str) -> bool {
-    matches!(is_active.trim(), "failed" | "inactive")
-}
-
-/// Why `openrgb.service` is not coming up, if it is down.
-fn unit_failed() -> Option<String> {
-    let out = Command::new("systemctl")
-        .args(["--user", "is-active", SYSTEMD_UNIT])
-        .output()
-        .ok()?;
-    unit_down(&String::from_utf8_lossy(&out.stdout))
-        .then(|| format!("{SYSTEMD_UNIT} failed; see `journalctl --user -u openrgb` for why."))
 }
 
 /// Waits (up to 20 s) until the SDK server at `addr` answers; stops early when `gone` reports
@@ -524,12 +575,56 @@ mod tests {
         Ok(())
     }
 
+    fn unit(show: &str) -> UnitState {
+        UnitState::parse(show)
+    }
+
     #[test]
-    fn unit_states() {
-        assert!(unit_down("failed\n"));
-        assert!(unit_down("inactive"));
-        assert!(!unit_down("active\n"));
-        assert!(!unit_down("activating"), "still starting: keep waiting");
+    fn unit_show_output_is_parsed() {
+        let u =
+            unit("LoadState=loaded\nActiveState=activating\nSubState=auto-restart\nNRestarts=3\n");
+        assert_eq!(
+            u,
+            UnitState {
+                load: "loaded".into(),
+                active: "activating".into(),
+                sub: "auto-restart".into(),
+                restarts: 3,
+            }
+        );
+        assert_eq!(unit("garbage\nNRestarts=x"), UnitState::default());
+    }
+
+    #[test]
+    fn masked_or_missing_units_are_absent() {
+        assert!(unit("LoadState=loaded").usable());
+        assert!(
+            !unit("LoadState=masked").usable(),
+            "fall back to the program"
+        );
+        assert!(!unit("LoadState=not-found").usable());
+        assert!(!unit("").usable());
+    }
+
+    #[test]
+    fn unit_down_states() {
+        let down = |show: &str, at_start: u32| unit(show).down(at_start);
+        assert!(down("ActiveState=failed", 0).is_some_and(|m| m.contains("failed")));
+        assert!(down("ActiveState=inactive", 0).is_some_and(|m| m.contains("stopped")));
+        assert_eq!(down("ActiveState=active\nNRestarts=0", 0), None);
+        assert_eq!(
+            down("ActiveState=activating\nNRestarts=2", 2),
+            None,
+            "first start"
+        );
+        assert!(
+            down(
+                "ActiveState=activating\nSubState=auto-restart\nNRestarts=4",
+                2
+            )
+            .is_some_and(|m| m.contains("keeps crashing (2 restarts)")),
+            "Restart=on-failure looping"
+        );
     }
 
     #[test]
