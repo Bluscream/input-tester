@@ -88,8 +88,12 @@ pub fn is_field_key(key: &LayoutKey, field: Field) -> bool {
     }
 }
 
+/// Keys that pick the whole keyboard as the first press (they are in neither smaller field).
+pub const FULL_FIELD_STARTERS: [&str; 6] =
+    ["Insert", "Home", "PageUp", "Delete", "End", "PageDown"];
+
 /// Which part of the keyboard is the minefield.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Field {
     /// The main block: number row to bottom letter row (48 keys).
@@ -403,9 +407,9 @@ impl Minesweeper {
     }
 }
 
-/// A game on the keyboard: first the fields are offered. The first key pressed in the main
-/// block or the number pad picks that field (the press is also the first reveal); the whole
-/// keyboard is picked with the mouse ([`Game::pick`], which can pick any field).
+/// A game on the keyboard: first the fields are offered, and the first key pressed picks one:
+/// a key of the main block or the number pad (that press is also the first reveal), or one of
+/// [`FULL_FIELD_STARTERS`] for the whole keyboard (that press only picks it).
 #[derive(Debug, Clone)]
 pub enum Game {
     Choosing {
@@ -435,20 +439,12 @@ impl Game {
         a.into_iter().chain(b)
     }
 
-    /// Picks a field from the mouse. Not a move: the next key press is the first reveal and
-    /// gets the safe start. Returns `false` once a field is already picked.
-    pub fn pick(&mut self, field: Field) -> bool {
-        let Self::Choosing { main, numpad, full } = self else {
-            return false;
-        };
-        let slot = match field {
-            Field::Main => main,
-            Field::Numpad => numpad,
-            Field::Full => full,
-        };
-        let picked = std::mem::replace(slot, Box::new(Minesweeper::new(&[], field, 1)));
-        *self = Self::Playing(picked);
-        true
+    /// While choosing, the whole-keyboard field shows only on its starter keys.
+    fn starter(&self, code: KeyCode) -> Option<&Minesweeper> {
+        match self {
+            Self::Choosing { full, .. } if FULL_FIELD_STARTERS.contains(&code.0) => Some(full),
+            _ => None,
+        }
     }
 
     /// The picked field (`None` while choosing).
@@ -471,12 +467,18 @@ impl Game {
     /// Reveals (or with `flag`, flags) the key's cell, picking the field first if needed.
     /// Returns `true` if anything changed.
     pub fn press(&mut self, code: KeyCode, flag: bool, now: Instant) -> bool {
-        if let Self::Choosing { main, numpad, .. } = self {
+        if let Self::Choosing { main, numpad, full } = self {
             // Flags do not pick a field: there is nothing to flag before the first reveal.
             if flag {
                 return false;
             }
             let empty = |f| Box::new(Minesweeper::new(&[], f, 1));
+            if FULL_FIELD_STARTERS.contains(&code.0) {
+                // Picking the whole keyboard is not a move: the next press is the first
+                // reveal (so it gets the safe start where the player chooses).
+                *self = Self::Playing(std::mem::replace(full, empty(Field::Full)));
+                return true;
+            }
             let picked = if main.has_key(code) {
                 std::mem::replace(main, empty(Field::Main))
             } else if numpad.has_key(code) {
@@ -503,12 +505,16 @@ impl Game {
 
     #[must_use]
     pub fn color(&self, code: KeyCode, now: Instant) -> Option<Rgb> {
-        self.fields().find_map(|g| g.color(code, now))
+        self.fields()
+            .chain(self.starter(code))
+            .find_map(|g| g.color(code, now))
     }
 
     #[must_use]
     pub fn label(&self, code: KeyCode, now: Instant) -> Option<String> {
-        self.fields().find_map(|g| g.label(code, now))
+        self.fields()
+            .chain(self.starter(code))
+            .find_map(|g| g.label(code, now))
     }
 
     #[must_use]
@@ -760,23 +766,23 @@ mod tests {
     }
 
     #[test]
-    fn the_whole_keyboard_is_picked_with_the_mouse() {
+    fn a_navigation_key_picks_the_whole_keyboard() {
         let map = LedMapping::resolve(&koorui_mk104(), Layout::Auto);
-        let mut g = Game::new(&map.keys, 5);
-        let now = Instant::now();
-        // Keys outside the two small fields pick nothing.
-        for key in ["Home", "Escape", "F5"] {
-            assert!(!g.press(KeyCode(key), false, now), "{key}");
+        for starter in FULL_FIELD_STARTERS {
+            let mut g = Game::new(&map.keys, 5);
+            let now = Instant::now();
+            // While choosing, the starters show the field; other non-field keys do not.
+            assert!(g.color(KeyCode(starter), now).is_some(), "{starter}");
+            assert!(g.color(KeyCode("F5"), now).is_none());
+            assert!(!g.press(KeyCode("F5"), false, now));
+            assert!(g.press(KeyCode(starter), false, now));
+            assert_eq!(g.field(), Some(Field::Full));
+            // Picking is not a move: mines are placed by the next press, which is safe.
+            assert_eq!(g.mine_keys(), []);
+            assert!(g.press(KeyCode("Escape"), false, now));
+            assert_eq!(g.state(), GameState::Playing);
+            assert_eq!(g.mine_keys().len(), 14);
         }
-        assert_eq!(g.field(), None);
-        assert!(g.pick(Field::Full));
-        assert_eq!(g.field(), Some(Field::Full));
-        assert!(!g.pick(Field::Main));
-        // Picking is not a move: mines are placed by the first press, which is safe.
-        assert_eq!(g.mine_keys(), []);
-        assert!(g.press(KeyCode("Escape"), false, now));
-        assert_eq!(g.state(), GameState::Playing);
-        assert_eq!(g.mine_keys().len(), 14);
     }
 
     #[test]

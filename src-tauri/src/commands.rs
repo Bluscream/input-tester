@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use input_tester_core::Settings;
-use input_tester_core::minesweeper::Field;
 use tauri::{Manager, State};
 
 use crate::openrgb_setup;
@@ -82,11 +81,6 @@ pub fn reload(app: AppState<'_>) {
 #[tauri::command]
 pub fn toggle_game(app: AppState<'_>) {
     app.toggle_game();
-}
-
-#[tauri::command]
-pub fn pick_game_field(app: AppState<'_>, field: Field) {
-    app.pick_game_field(field);
 }
 
 /// Minesweeper's look for the window: `icon` (PNG bytes drawn by the page) and the title

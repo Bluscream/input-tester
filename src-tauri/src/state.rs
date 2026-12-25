@@ -330,19 +330,6 @@ impl App {
         self.emit();
     }
 
-    /// Picks the minefield (a mouse click while the fields are offered).
-    pub fn pick_game_field(&self, field: Field) {
-        {
-            let mut inner = self.lock();
-            if !inner.game.as_mut().is_some_and(|g| g.pick(field)) {
-                return;
-            }
-            tracing::info!(?field, "minesweeper: field picked");
-            self.push_lighting(&inner, Instant::now());
-        }
-        self.emit();
-    }
-
     /// Starts over (fields offered again), from the mouse; any time during a game.
     pub fn restart_game(&self) {
         {

@@ -477,11 +477,7 @@ function renderSetup(s: Snapshot): void {
 /** Built once: snapshots arrive many times a second, and replacing a button between press
  *  and release swallows the click. */
 const gameText = make("span");
-const pickField = (field: string) => () => { invoke("pick_game_field", { field }).catch(console.error); };
 const gameButtons = {
-  main: action("Main block", pickField("main")),
-  numpad: action("Number pad", pickField("numpad")),
-  full: action("⌨ Whole keyboard", pickField("full")),
   restart: action("New game", () => { invoke("restart_game").catch(console.error); }),
   quit: action("Quit", () => { invoke("toggle_game").catch(console.error); }),
 };
@@ -526,16 +522,12 @@ function renderGame(g: GameView | null): void {
   document.body.classList.toggle("playing-game", g !== null);
   if (!g) return;
   status.dataset["state"] = g.state;
-  // Every action is a button (the key shortcuts are extras; the whole keyboard has none,
-  // since all its keys are cells).
-  const choosing = g.field === null;
-  gameButtons.main.hidden = !choosing;
-  gameButtons.numpad.hidden = !choosing;
-  gameButtons.full.hidden = !choosing;
-  gameButtons.restart.hidden = choosing;
+  // New game and Quit are buttons in every mode (the key shortcuts are extras; the whole
+  // keyboard has none, since all its keys are cells).
+  gameButtons.restart.hidden = g.field === null;
   if (g.field === null) {
     gameText.textContent =
-      "💣 Minesweeper   ·   pick a field, or press a key on the main block or the number pad   ·   Esc: quit";
+      "💣 Minesweeper   ·   first key decides: main block, number pad, or Ins / Home / PgUp / Del / End / PgDn for the whole keyboard   ·   Esc: quit";
     return;
   }
   const face = g.state === "won" ? "😎 You win!" : g.state === "lost" ? "💥 Boom!" : "💣 Minesweeper";
