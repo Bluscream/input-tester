@@ -12,7 +12,11 @@ mod state;
 #[cfg(windows)]
 mod taskbar_icon;
 
-use std::{path::Path, sync::Arc};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use input_tester_core::Settings;
 use tauri::{Manager, RunEvent};
@@ -57,9 +61,32 @@ fn load_settings(path: &Path) -> Settings {
     }
 }
 
+/// Where the log goes on Linux: `$XDG_STATE_HOME/input-tester`, else `~/.local/state/…`.
+/// A relative `XDG_STATE_HOME` is ignored, as the XDG spec says.
+fn xdg_log_dir(state_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let absolute = |v: OsString| Some(PathBuf::from(v)).filter(|p| p.is_absolute());
+    state_home
+        .and_then(absolute)
+        .or_else(|| home.and_then(absolute).map(|h| h.join(".local/state")))
+        .map(|dir| dir.join("input-tester"))
+}
+
+/// The log file: the XDG state folder on Linux, the temp folder elsewhere (Windows:
+/// `%TEMP%`) and as the fallback when the state folder cannot be created.
+fn log_path() -> PathBuf {
+    const NAME: &str = "input-tester.log";
+    if cfg!(target_os = "linux")
+        && let Some(dir) = xdg_log_dir(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
+        && std::fs::create_dir_all(&dir).is_ok()
+    {
+        return dir.join(NAME);
+    }
+    std::env::temp_dir().join(NAME)
+}
+
 fn main() -> anyhow::Result<()> {
     // Release builds have no console, so the log also goes to a file (overwritten per start).
-    let log_path = std::env::temp_dir().join("input-tester.log");
+    let log_path = log_path();
     let log_file = std::fs::File::create(&log_path).ok();
     let builder = tracing_subscriber::fmt()
         .with_env_filter(
@@ -134,4 +161,38 @@ fn main() -> anyhow::Result<()> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(s: &str) -> OsString {
+        OsString::from(s)
+    }
+
+    #[test]
+    fn xdg_state_home_wins() {
+        assert_eq!(
+            xdg_log_dir(Some(os("/x/state")), Some(os("/home/u"))),
+            Some(PathBuf::from("/x/state/input-tester"))
+        );
+    }
+
+    #[test]
+    fn falls_back_to_home_local_state() {
+        let expected = Some(PathBuf::from("/home/u/.local/state/input-tester"));
+        assert_eq!(xdg_log_dir(None, Some(os("/home/u"))), expected);
+        assert_eq!(
+            xdg_log_dir(Some(os("relative/state")), Some(os("/home/u"))),
+            expected,
+            "a relative XDG_STATE_HOME is ignored"
+        );
+    }
+
+    #[test]
+    fn nothing_usable() {
+        assert_eq!(xdg_log_dir(None, None), None);
+        assert_eq!(xdg_log_dir(Some(os("")), Some(os("rel"))), None);
+    }
 }
