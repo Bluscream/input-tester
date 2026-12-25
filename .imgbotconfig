@@ -1,0 +1,7 @@
+{
+  "ignoredFiles": [
+    "src-tauri/icons/**",
+    "*.ico",
+    "*.icns"
+  ]
+}
