@@ -489,8 +489,15 @@ async fn end(conn: Option<&mut Connection>, restore: bool, report: &impl Fn(Repo
         return Ok(());
     };
     if restore {
-        // Mode first: some controllers reload stored colours on a mode change. Looked up by
-        // name, since the controller data was re-read and indices could drift.
+        // Colours first, while the device is still in the app's live per-LED mode (writing
+        // them there is harmless): OpenRGB keeps one colour buffer per device, and an effect
+        // mode does not use or reset it, so this is the only point to put it back.
+        c.controller
+            .set_leds(saved.colors.clone())
+            .await
+            .context("restoring colours")?;
+        // Then the mode, looked up by name (the controller data was re-read and indices could
+        // drift).
         let per_led = c
             .controller
             .modes()
@@ -503,8 +510,8 @@ async fn end(conn: Option<&mut Connection>, restore: bool, report: &impl Fn(Repo
                 .await
                 .context("restoring mode")?;
         }
-        // Per-LED colours only mean something in a per-LED mode; writing them in an effect
-        // mode can force some devices back to static colour.
+        // Some controllers reload stored colours on a mode change; a per-LED mode gets its
+        // colours once more. (Never in an effect mode: that can force some devices to static.)
         if per_led {
             c.controller
                 .set_leds(saved.colors.clone())
