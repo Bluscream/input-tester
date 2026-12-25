@@ -35,10 +35,11 @@ use input_tester_core::minesweeper::{Game, GameView};
 // Minesweeper's app side; a child module so it can use the private state.
 #[path = "game.rs"]
 mod game;
+// Quitting (restore the lighting off the UI thread, then exit); a child module for the same
+// reason.
+#[path = "quit.rs"]
+mod quit;
 
-/// How long quitting waits for the lighting worker: its own overall bound plus a margin.
-const RESTORE_TIMEOUT: Duration =
-    crate::lighting::END_BUDGET.saturating_add(Duration::from_millis(500));
 /// Frame interval while keys fade (~30 fps; also caps the `OpenRGB` update rate).
 const FADE_FRAME: Duration = Duration::from_millis(33);
 /// LED colour of keys outside the minefield while the game is on.
@@ -769,54 +770,6 @@ impl App {
         tracing::info!("reloaded");
         self.connect_lighting(&settings);
         self.emit();
-    }
-
-    /// Ends any test, gives the keyboard its own lighting back, then exits. Returns at once:
-    /// the window is hidden and the waiting happens on a worker thread, so the UI thread never
-    /// blocks. A second request while that runs exits immediately.
-    pub fn quit(&self) {
-        if self.quitting.swap(true, Ordering::SeqCst) {
-            tracing::warn!("quit requested again: exiting now");
-            self.handle.exit(0);
-            return;
-        }
-        if let Some(window) = self.handle.get_webview_window("main")
-            && let Err(e) = window.hide()
-        {
-            tracing::debug!("hiding the window on quit failed: {e}");
-        }
-        let me = self.me.upgrade();
-        let spawned = me.map(|me| {
-            std::thread::Builder::new()
-                .name("quit".into())
-                .spawn(move || me.finish_quit())
-        });
-        if !matches!(spawned, Some(Ok(_))) {
-            tracing::warn!("no quit thread; restoring on this thread");
-            self.finish_quit();
-        }
-    }
-
-    /// The blocking part of [`Self::quit`].
-    fn finish_quit(&self) {
-        let (tx, rx) = mpsc::channel();
-        // Release first: ending a test must not re-arm the lock while exiting.
-        {
-            let mut inner = self.lock();
-            inner.locked = false;
-            if let Some(hook) = &inner.hook {
-                hook.disarm();
-            }
-        }
-        self.end_test();
-        let restore = self.lock().settings.lighting.restore_on_exit;
-        self.send(Command::End {
-            restore,
-            done: Some(tx),
-        });
-        // No reply within the timeout (or no test running) still exits.
-        let _ = rx.recv_timeout(RESTORE_TIMEOUT);
-        self.handle.exit(0);
     }
 
     pub fn reconnect(&self) {
