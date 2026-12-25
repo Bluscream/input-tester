@@ -84,6 +84,50 @@ fn log_path() -> PathBuf {
     std::env::temp_dir().join(NAME)
 }
 
+/// Quits through the normal path (restore the lighting, release input) on SIGTERM, SIGINT or
+/// SIGHUP, as closing the window does. A second signal exits at once; the kernel still drops
+/// any input grab then, only the lighting stays as the app left it.
+#[cfg(unix)]
+fn quit_on_signals(handle: tauri::AppHandle) {
+    use tokio::signal::unix::{SignalKind, signal};
+    tauri::async_runtime::spawn(async move {
+        let streams = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::hangup()),
+        );
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) = streams else {
+            tracing::warn!("signal handlers unavailable; lighting is not restored on kill");
+            return;
+        };
+        loop {
+            let name = tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                _ = int.recv() => "SIGINT",
+                _ = hup.recv() => "SIGHUP",
+            };
+            if QUITTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                tracing::warn!(signal = name, "second signal: exiting now");
+                std::process::exit(1);
+            }
+            tracing::info!(signal = name, "quitting: restoring lighting first");
+            let handle = handle.clone();
+            // `quit` waits for the lighting worker, so keep it off the async threads.
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Some(state) = handle.try_state::<Arc<App>>() {
+                    state.quit();
+                } else {
+                    handle.exit(0);
+                }
+            });
+        }
+    });
+}
+
+/// A quit signal arrived already.
+#[cfg(unix)]
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn main() -> anyhow::Result<()> {
     // Release builds have no console, so the log also goes to a file (overwritten per start).
     let log_path = log_path();
@@ -119,6 +163,8 @@ fn main() -> anyhow::Result<()> {
             migrate_settings(&dir, &path);
             let settings = load_settings(&path);
             app.manage(App::new(app.handle().clone(), path, settings));
+            #[cfg(unix)]
+            quit_on_signals(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
