@@ -45,6 +45,10 @@ pub struct Minesweeper {
     /// The mine that was hit.
     boom: Option<usize>,
     started_at: Option<Instant>,
+    /// Paused since then (keys ignored, clock stopped).
+    paused_at: Option<Instant>,
+    /// Time spent paused before the current pause, left out of the clock.
+    paused_total: Duration,
     rng: u64,
     field: Field,
 }
@@ -58,6 +62,7 @@ pub struct GameView {
     /// `None` while the player has not picked a field yet.
     pub field: Option<Field>,
     pub seconds: u64,
+    pub paused: bool,
 }
 
 /// The playable keys: plain 1u keys of the four main rows (number row to bottom letter row).
@@ -176,6 +181,8 @@ impl Minesweeper {
             ended_at: None,
             boom: None,
             started_at: None,
+            paused_at: None,
+            paused_total: Duration::ZERO,
             rng: seed | 1,
             field,
         }
@@ -328,14 +335,30 @@ impl Minesweeper {
     #[must_use]
     pub fn view(&self, now: Instant) -> GameView {
         let flags = self.cells.iter().filter(|c| c.flagged).count();
-        let end = self.ended_at.unwrap_or(now);
+        // The clock stops while paused and does not count paused time.
+        let end = self.ended_at.or(self.paused_at).unwrap_or(now);
         GameView {
             state: self.state,
             mines_left: i64::try_from(self.mines).unwrap_or(0) - i64::try_from(flags).unwrap_or(0),
             field: Some(self.field),
-            seconds: self
-                .started_at
-                .map_or(0, |s| end.duration_since(s).as_secs()),
+            seconds: self.started_at.map_or(0, |s| {
+                end.duration_since(s)
+                    .saturating_sub(self.paused_total)
+                    .as_secs()
+            }),
+            paused: self.paused_at.is_some(),
+        }
+    }
+
+    /// Pauses (keys are ignored, the clock stops) or resumes. Only a running game pauses.
+    pub fn set_paused(&mut self, paused: bool, now: Instant) {
+        match (paused, self.paused_at) {
+            (true, None) if self.state == GameState::Playing => self.paused_at = Some(now),
+            (false, Some(at)) => {
+                self.paused_total += now.duration_since(at);
+                self.paused_at = None;
+            }
+            _ => {}
         }
     }
 
@@ -467,6 +490,10 @@ impl Game {
     /// Reveals (or with `flag`, flags) the key's cell, picking the field first if needed.
     /// Returns `true` if anything changed.
     pub fn press(&mut self, code: KeyCode, flag: bool, now: Instant) -> bool {
+        // Paused: the player is typing elsewhere; the field must not change.
+        if self.is_paused() {
+            return false;
+        }
         if let Self::Choosing { main, numpad, full } = self {
             // Flags do not pick a field: there is nothing to flag before the first reveal.
             if flag {
@@ -530,9 +557,22 @@ impl Game {
                 mines_left: 0,
                 field: None,
                 seconds: 0,
+                paused: false,
             },
             Self::Playing(g) => g.view(now),
         }
+    }
+
+    /// Pauses or resumes a picked field (no effect while choosing or once over).
+    pub fn set_paused(&mut self, paused: bool, now: Instant) {
+        if let Self::Playing(g) = self {
+            g.set_paused(paused, now);
+        }
+    }
+
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        matches!(self, Self::Playing(g) if g.paused_at.is_some())
     }
 }
 
@@ -752,6 +792,32 @@ mod tests {
         }
         assert!(saw_fade, "reveal flashes no longer fade");
         assert_eq!(Rgb::new(0, 105, 30).full_brightness(), Rgb::new(0, 255, 72));
+    }
+
+    #[test]
+    fn pausing_ignores_keys_and_stops_the_clock() {
+        let mut g = Game::new(&LedMapping::resolve(&koorui_mk104(), Layout::Auto).keys, 3);
+        let t0 = Instant::now();
+        assert!(g.press(KeyCode("KeyG"), false, t0));
+        let before = g.mine_keys();
+        g.set_paused(true, t0 + Duration::from_secs(10));
+        assert!(g.is_paused() && g.view(t0 + Duration::from_secs(100)).paused);
+        // Typing elsewhere changes nothing, and paused time does not count.
+        for key in ["KeyQ", "KeyW", "Digit1", "KeyM"] {
+            assert!(
+                !g.press(KeyCode(key), false, t0 + Duration::from_secs(50)),
+                "{key}"
+            );
+            assert!(
+                !g.press(KeyCode(key), true, t0 + Duration::from_secs(50)),
+                "{key}"
+            );
+        }
+        assert_eq!(g.view(t0 + Duration::from_secs(100)).seconds, 10);
+        g.set_paused(false, t0 + Duration::from_secs(100));
+        assert_eq!(g.view(t0 + Duration::from_secs(105)).seconds, 15);
+        assert_eq!(g.mine_keys(), before);
+        assert!(!g.is_paused());
     }
 
     #[test]

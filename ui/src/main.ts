@@ -18,7 +18,7 @@ interface KeyView {
   gameLabel: string | null;
 }
 
-interface GameView { state: "playing" | "won" | "lost"; minesLeft: number; field: "main" | "numpad" | "full" | null; seconds: number }
+interface GameView { state: "playing" | "won" | "lost"; minesLeft: number; field: "main" | "numpad" | "full" | null; seconds: number; paused: boolean }
 
 type DeviceStatus =
   | { state: "disabled" }
@@ -484,6 +484,7 @@ function renderSetup(s: Snapshot): void {
  *  and release swallows the click. */
 const gameText = make("span");
 const gameButtons = {
+  pause: action("⏸ Pause", () => { call("toggle_pause"); }),
   restart: action("New game", () => { call("restart_game"); }),
   quit: action("Quit", () => { call("toggle_game"); }),
 };
@@ -534,6 +535,13 @@ function renderGame(g: GameView | null): void {
   // New game and Quit are buttons in every mode (the key shortcuts are extras; the whole
   // keyboard has none, since all its keys are cells).
   gameButtons.restart.hidden = g.field === null;
+  // Only a running game pauses; the label flips to Resume while paused.
+  gameButtons.pause.hidden = g.field === null || (g.state !== "playing" && !g.paused);
+  gameButtons.pause.textContent = g.paused ? "▶ Resume" : "⏸ Pause";
+  if (g.paused) {
+    gameText.textContent = `⏸ Paused   ·   keys go to other apps, the field is kept   ·   ${g.seconds}s`;
+    return;
+  }
   if (g.field === null) {
     gameText.textContent =
       "First key decides: main block, number pad, or Ins / Home / PgUp / Del / End / PgDn for the whole keyboard   ·   Esc: quit";

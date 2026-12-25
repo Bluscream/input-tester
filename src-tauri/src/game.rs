@@ -44,6 +44,20 @@ impl App {
         self.emit();
     }
 
+    /// Pauses or resumes the game (the game bar's button), so the player can type elsewhere.
+    pub fn toggle_pause(&self) {
+        {
+            let mut inner = self.lock();
+            let Some(game) = inner.game.as_mut() else {
+                return;
+            };
+            let paused = !game.is_paused();
+            game.set_paused(paused, Instant::now());
+            tracing::info!(paused = game.is_paused(), "minesweeper: pause toggled");
+        }
+        self.emit();
+    }
+
     /// Ends the game, if one is running (exit combo, failsafe).
     pub(super) fn stop_game(&self) {
         {
@@ -77,7 +91,8 @@ impl App {
         let Some(state) = inner.game.as_ref().map(Game::state) else {
             return false;
         };
-        if !down {
+        // Paused: every key (Esc and Enter included) belongs to whatever the player types in.
+        if !down || inner.game.as_ref().is_some_and(Game::is_paused) {
             return false;
         }
         let now = Instant::now();
