@@ -103,6 +103,8 @@ struct ModeTraits<'a> {
     per_led: bool,
     /// Every change is written to the device's own memory.
     auto_save: bool,
+    /// Has a speed or direction setting: an effect, not a still colour per LED.
+    animated: bool,
 }
 
 impl<'a> From<&'a ModeData> for ModeTraits<'a> {
@@ -111,6 +113,10 @@ impl<'a> From<&'a ModeData> for ModeTraits<'a> {
             name: m.name(),
             per_led: m.color_mode() == ColorMode::PerLED,
             auto_save: m.flags().contains(ModeFlag::AutomaticSave),
+            animated: m.flags().contains(ModeFlag::HasSpeed)
+                || m.flags().contains(ModeFlag::HasDirectionLR)
+                || m.flags().contains(ModeFlag::HasDirectionUD)
+                || m.flags().contains(ModeFlag::HasDirectionHV),
         }
     }
 }
@@ -120,21 +126,33 @@ impl<'a> From<&'a ModeData> for ModeTraits<'a> {
 /// `openrgb2` only accepts a mode literally named "Direct"; devices name theirs differently
 /// (`EVision` keyboards: "Custom"), so the colour mode decides. A mode that saves every change
 /// (`AutomaticSave`) is refused: live frames would rewrite the device's memory many times a
-/// second. Returns the mode's index, or the reason none fits.
+/// second. So is an effect mode (speed or direction settings, like a per-LED "Breathing"),
+/// unless it is named like a still mode ("Direct", "Custom", "Static"). Returns the mode's
+/// index, or the reason none fits.
 fn live_mode(device: &str, modes: &[ModeTraits<'_>]) -> Result<usize, NoLiveMode> {
-    let usable = |m: &ModeTraits<'_>| m.per_led && !m.auto_save;
+    let still = |m: &ModeTraits<'_>| {
+        !m.animated
+            || ["direct", "custom", "static"]
+                .iter()
+                .any(|n| m.name.eq_ignore_ascii_case(n))
+    };
+    let usable = |m: &ModeTraits<'_>| m.per_led && !m.auto_save && still(m);
     let direct = modes
         .iter()
         .position(|m| usable(m) && m.name.eq_ignore_ascii_case("direct"));
     if let Some(index) = direct.or_else(|| modes.iter().position(usable)) {
         return Ok(index);
     }
-    let message = match modes.iter().find(|m| m.per_led) {
+    let message = match modes.iter().find(|m| m.per_led && m.auto_save) {
         Some(saving) => format!(
             "{device} has no live per-LED mode in this OpenRGB build: its per-LED mode \
              \"{}\" saves every change to the device's memory. Per-key lighting is off; \
              testing works without it.",
             saving.name
+        ),
+        None if modes.iter().any(|m| m.per_led) => format!(
+            "{device} has no still per-LED mode in this OpenRGB build (only effects). Per-key \
+             lighting is off; testing works without it."
         ),
         None => format!(
             "{device} has no per-LED lighting mode in this OpenRGB build. Per-key lighting is \
@@ -163,6 +181,8 @@ struct Connection {
     _client: OpenRgbClient,
     controller: Controller,
     saved: Option<Saved>,
+    /// Host, port and device name it was made with, to reconnect for a restore.
+    target: (String, u16, Option<String>),
 }
 
 /// Lighting state from before the test.
@@ -295,7 +315,7 @@ async fn handle(
     match cmd {
         Command::Connect { host, port, device } => {
             // Give the previous device its own lighting back before letting go of it.
-            if let Err(e) = end(conn.as_mut(), true, report).await {
+            if let Err(e) = end_with_retry(conn, true, report).await {
                 tracing::warn!("restoring lighting before reconnect failed: {e:#}");
             }
             *conn = None;
@@ -312,7 +332,7 @@ async fn handle(
             *conn = Some(c);
         }
         Command::Disconnect => {
-            let result = end(conn.as_mut(), true, report).await;
+            let result = end_with_retry(conn, true, report).await;
             *conn = None;
             report(Report::Status(DeviceStatus::Disabled));
             result?;
@@ -327,7 +347,7 @@ async fn handle(
             }
         }
         Command::End { restore, done } => {
-            let result = end(conn.as_mut(), restore, report).await;
+            let result = end_with_retry(conn, restore, report).await;
             if let Some(done) = done {
                 // The waiter may have given up (exit timeout); nothing to do then.
                 let _ = done.send(());
@@ -425,13 +445,47 @@ async fn connect(
         _client: client,
         controller,
         saved: None,
+        target: (host.to_owned(), port, device.map(str::to_owned)),
     };
     Ok((conn, names))
 }
 
+/// [`end`], and when restoring failed, once more over a fresh connection (the old stream may
+/// be out of sync), so the device's own lighting is not lost to one bad reply.
+async fn end_with_retry(
+    conn: &mut Option<Connection>,
+    restore: bool,
+    report: &impl Fn(Report),
+) -> Result<()> {
+    let Err(first) = end(conn.as_mut(), restore, report).await else {
+        return Ok(());
+    };
+    if !restore {
+        return Err(first);
+    }
+    let Some(Connection {
+        saved: Some(saved),
+        target: (host, port, device),
+        ..
+    }) = conn.take()
+    else {
+        return Err(first);
+    };
+    tracing::warn!("restoring lighting failed: {first:#}; retrying over a new connection");
+    let (mut fresh, _) = connect(&host, port, device.as_deref())
+        .await
+        .with_context(|| format!("{first:#}; reconnecting to restore the lighting"))?;
+    fresh.saved = Some(saved);
+    let result = end(Some(&mut fresh), true, report).await;
+    *conn = Some(fresh);
+    result.context("restoring the lighting after reconnecting")
+}
+
+/// Puts the remembered lighting back (if `restore`) and forgets it. On failure the remembered
+/// state is kept, so a retry can still restore it.
 async fn end(conn: Option<&mut Connection>, restore: bool, report: &impl Fn(Report)) -> Result<()> {
     let Some(c) = conn else { return Ok(()) };
-    let Some(saved) = c.saved.take() else {
+    let Some(saved) = c.saved.as_ref() else {
         return Ok(());
     };
     if restore {
@@ -453,11 +507,12 @@ async fn end(conn: Option<&mut Connection>, restore: bool, report: &impl Fn(Repo
         // mode can force some devices back to static colour.
         if per_led {
             c.controller
-                .set_leds(saved.colors)
+                .set_leds(saved.colors.clone())
                 .await
                 .context("restoring colours")?;
         }
     }
+    c.saved = None;
     // Re-read either way, so the UI shows what the keyboard shows now.
     c.controller
         .sync_controller_data()
@@ -492,7 +547,31 @@ mod tests {
             name,
             per_led,
             auto_save,
+            animated: false,
         }
+    }
+
+    fn effect(name: &str) -> ModeTraits<'_> {
+        ModeTraits {
+            animated: true,
+            ..mode(name, true, false)
+        }
+    }
+
+    #[test]
+    fn per_led_effects_are_not_used() {
+        // MSI boards: per-LED "Breathing" and "Flashing" with speed settings.
+        let modes = [effect("Breathing"), effect("Flashing")];
+        let message = live_mode("Board", &modes)
+            .err()
+            .map_or_default(|e| e.message);
+        assert!(message.contains("only effects"), "{message}");
+        let modes = [effect("Breathing"), effect("Static")];
+        assert_eq!(
+            live_mode("Board", &modes).ok(),
+            Some(1),
+            "a still name is trusted"
+        );
     }
 
     #[test]
