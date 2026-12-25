@@ -47,11 +47,12 @@
 <details open>
 <summary>Show screenshots</summary>
 
-| Screen | |
-| :--- | :---: |
-| **All devices at once**: keyboard (mirroring its OpenRGB LEDs) and mouse cards, sidebar with per-device progress | <img src="docs/screenshots/devices.png" alt="Every device's layout in one grid: keyboard with OpenRGB mirror and a mouse" width="640"> |
-| **KeySweeper**: Minesweeper on the keyboard (and its LEDs), with mines left, timer, Hint, Pause, New game and Quit in the game bar | <img src="docs/screenshots/keysweeper.png" alt="KeySweeper: a Minesweeper game on the main key block, numbers and unopened keys drawn on the keyboard" width="640"> |
-| **Settings**: capture and blocking, failsafe, exit combos, window mode, OpenRGB connection and colours | <img src="docs/screenshots/settings.png" alt="Settings dialog with input, exit, window, OpenRGB and colour options" width="640"> |
+| | |
+| :---: | :---: |
+| <img src="docs/screenshots/devices.png" alt="Every device's layout in one grid: keyboard with OpenRGB mirror and a mouse" width="100%"> | <img src="docs/screenshots/keysweeper.png" alt="KeySweeper: a Minesweeper game on the main key block, numbers and unopened keys drawn on the keyboard" width="100%"> |
+| **All devices at once**: keyboard (mirroring its OpenRGB LEDs) and mouse cards, per-device progress | **KeySweeper**: Minesweeper on the keyboard and its LEDs, with Hint, Pause, New game and Quit |
+| <img src="docs/screenshots/settings.png" alt="Settings dialog with input, exit, window, OpenRGB and colour options" width="100%"> | |
+| **Settings**: capture and blocking, failsafe, exit combos, window mode, OpenRGB and colours | |
 
 </details>
 
