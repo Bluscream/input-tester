@@ -399,7 +399,7 @@ async fn p7_disconnect_fails_then_reconnect_then_disconnect_restores_original() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn p7_stale_stash_does_not_override_a_later_user_change() {
+async fn p7_known_false_keep_user_sets_direct_colours_after_a_failed_disconnect() {
     let world = World::new();
     let tx = start(&world);
     assert!(tx.send(connect_cmd()).is_ok());
@@ -418,11 +418,9 @@ async fn p7_stale_stash_does_not_override_a_later_user_change() {
     lock(&world).state.active = "Direct".to_owned();
     lock(&world).state.colors = vec![Color::new(7, 7, 7); 3];
     quit(&tx).await;
-    assert_eq!(
-        shows(&world),
-        ("Direct".to_owned(), vec![Color::new(7, 7, 7); 3]),
-        "the user's later change wins over the stale stash"
-    );
+    // Documented false keep (audit 9): after a failure OpenRGB may have restarted, and a
+    // restart's buffer cannot be told from the user's Direct colours, so the original returns.
+    assert_eq!(shows(&world), original_state());
 }
 
 #[tokio::test(start_paused = true)]

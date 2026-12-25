@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::stash::TRACE_FRAMES;
 use super::*;
 
 fn mode(name: &str, per_led: bool, auto_save: bool) -> ModeInfo {
@@ -31,48 +32,89 @@ fn saved(mode: &str) -> Saved {
 
 /// The app drove the device in "Direct" and last wrote a red frame.
 fn trace() -> Trace {
-    Trace {
-        live_mode: "Direct".to_owned(),
-        default_mode: "Direct".to_owned(),
-        wrote: vec![vec![Color::new(200, 0, 0)]],
+    let mut t = Trace::new("Direct".to_owned(), "Direct".to_owned());
+    t.wrote(&[Color::new(200, 0, 0)]);
+    t
+}
+
+fn stash_of(device: &str, mode: &str) -> Stash {
+    Stash {
+        target: target(device),
+        device: DeviceIdent::default(),
+        saved: saved(mode),
+        trace: trace(),
     }
 }
 
 #[test]
-fn a_stash_is_dropped_when_the_user_changed_the_device() {
-    let stash = Stash {
-        target: target("kbd"),
-        saved: saved("Rainbow"),
-        trace: trace(),
-    };
+fn a_stash_is_dropped_only_on_evidence_of_a_user_change() {
+    let stash = stash_of("kbd", "Rainbow");
     let red = [Color::new(200, 0, 0)];
+    // Evidence: another mode while the buffer still shows the app's frame (or the original).
+    assert!(
+        !stash.still_ours("Static", &red, None),
+        "the user picked Static"
+    );
+    assert!(!stash.still_ours("Static", &[Color::new(1, 2, 3)], None));
+    // No evidence: a fresh buffer in an unknown mode is a restart into a stored mode.
+    assert!(stash.still_ours("Color Wheel", &[Color::new(0, 0, 0)], None));
+    assert!(stash.still_ours("Color Wheel", &[Color::new(9, 60, 9)], None));
+    // No evidence: known modes, any colours (documented false keeps included).
     assert!(
         stash.still_ours("Direct", &red, None),
         "the app's last frame"
     );
     assert!(
-        stash.still_ours("Direct", &[Color::new(1, 2, 3)], None),
-        "the original colours"
+        stash.still_ours("Direct", &[Color::new(7, 7, 7)], None),
+        "false keep"
     );
+    assert!(stash.still_ours("Rainbow", &red, None), "the original mode");
     assert!(
-        !stash.still_ours("Direct", &[Color::new(7, 7, 7)], None),
-        "colours the user set"
+        stash.still_ours("Static", &red, Some("Static")),
+        "the default mode"
     );
-    assert!(
-        !stash.still_ours("Static", &red, None),
-        "a mode the user picked"
-    );
-    // On a reconnect, the device's current state wins over a stale stash.
+    // No evidence: a changed LED count (restarted or reconfigured).
+    assert!(stash.still_ours("Static", &[Color::new(200, 0, 0); 2], None));
+    // On a reconnect, a user's mode change wins over the stash.
     let mut stale = Some(stash);
     let now = Saved {
-        colors: vec![Color::new(7, 7, 7)],
-        mode: "Direct".to_owned(),
+        colors: red.to_vec(),
+        mode: "Static".to_owned(),
     };
     assert_eq!(
         original(&mut stale, &target("kbd"), now.clone()),
         (now, None)
     );
     assert_eq!(stale, None, "the stale stash is gone");
+}
+
+#[test]
+fn quantised_colours_still_match_the_app_frame() {
+    // A 4-bit channel truncated: 203 reads back as 192 (off by 11).
+    let stash = stash_of("kbd", "Rainbow");
+    let mut t = stash.trace.clone();
+    t.wrote(&[Color::new(203, 0, 0)]);
+    let stash = Stash { trace: t, ..stash };
+    assert!(
+        !stash.still_ours("Static", &[Color::new(192, 0, 0)], None),
+        "still the app's frame"
+    );
+}
+
+#[test]
+fn colours_are_fitted_to_the_leds_the_device_has_now() {
+    let saved = [
+        Color::new(1, 1, 1),
+        Color::new(2, 2, 2),
+        Color::new(3, 3, 3),
+    ];
+    let now4 = [Color::new(9, 9, 9); 4];
+    assert_eq!(
+        fit(&saved, &now4),
+        [saved[0], saved[1], saved[2], Color::new(9, 9, 9)],
+        "an extra LED keeps what it shows"
+    );
+    assert_eq!(fit(&saved, &now4[..2]), saved[..2], "cut to two LEDs");
 }
 
 #[test]
@@ -84,16 +126,36 @@ fn a_trace_keeps_the_last_frames() {
         t.wrote(&frame);
         t.wrote(&frame); // a repeated frame is kept once
     }
-    assert_eq!(t.wrote.len(), TRACE_FRAMES);
+    let frames: Vec<&Vec<Color>> = t.frames().collect();
+    assert_eq!(frames.len(), TRACE_FRAMES);
     assert_eq!(
-        t.wrote[0],
+        *frames[0],
         [Color::new(88, 0, 0)],
         "frame 88 is the oldest kept"
     );
     assert_eq!(
-        t.wrote[TRACE_FRAMES - 1],
+        *frames[TRACE_FRAMES - 1],
         [Color::new(87, 2, 0)],
         "frame 599 the newest"
+    );
+}
+
+#[test]
+fn alternating_frames_do_not_push_older_ones_out() {
+    let mut t = Trace::default();
+    for c in 0..500u16 {
+        let [lo, hi] = c.to_le_bytes();
+        t.wrote(&[Color::new(lo, hi, 1)]);
+    }
+    let (a, b) = ([Color::new(255, 0, 0)], [Color::new(0, 255, 0)]);
+    for _ in 0..1000 {
+        t.wrote(&a);
+        t.wrote(&b);
+    }
+    assert_eq!(t.frames().count(), 502);
+    assert!(
+        t.frames().any(|f| f[..] == [Color::new(0, 0, 1)]),
+        "the first frame is kept"
     );
 }
 
@@ -105,11 +167,7 @@ fn target(device: &str) -> Target {
 
 #[test]
 fn an_unrestored_stash_of_the_same_device_is_the_original() {
-    let mut stash = Some(Stash {
-        target: target("kbd"),
-        saved: saved("Rainbow"),
-        trace: trace(),
-    });
+    let mut stash = Some(stash_of("kbd", "Rainbow"));
     // After a failed restore the device shows the app's own Direct colours.
     let (got, inherited) = original(&mut stash, &target("kbd"), saved("Direct"));
     assert_eq!(got, saved("Rainbow"));
@@ -123,11 +181,7 @@ fn an_unrestored_stash_of_the_same_device_is_the_original() {
 
 #[test]
 fn a_stash_of_another_device_is_never_overwritten() {
-    let other = Some(Stash {
-        target: target("mouse"),
-        saved: saved("Breathing"),
-        trace: trace(),
-    });
+    let other = Some(stash_of("mouse", "Breathing"));
     let mut stash = other.clone();
     let (got, _) = original(&mut stash, &target("kbd"), saved("Static"));
     assert_eq!(got, saved("Static"), "the new device's own state");
@@ -224,6 +278,13 @@ struct World {
     direct_loads: Option<Color>,
     /// When each `connect` started.
     connects: Vec<tokio::time::Instant>,
+    /// The next N `set_leds` calls never answer, before writing.
+    hang_set_leds: u32,
+    /// `set_leds` calls made while the active mode was not a per-LED one.
+    effect_writes: u32,
+    /// Which controller this is; `rank` orders the keyboards (lowest is "the first").
+    ident: DeviceIdent,
+    rank: u32,
 }
 
 const ORIGINAL: Color = Color::new(1, 2, 3);
@@ -250,6 +311,14 @@ impl World {
             round_mask: 0xFF,
             direct_loads: None,
             connects: Vec::new(),
+            hang_set_leds: 0,
+            effect_writes: 0,
+            ident: DeviceIdent {
+                name: "Fake Keyboard".to_owned(),
+                location: "HID: /dev/hidraw1".to_owned(),
+                serial: String::new(),
+            },
+            rank: 0,
         }))
     }
 }
@@ -258,12 +327,17 @@ fn lock(world: &Mutex<World>) -> std::sync::MutexGuard<'_, World> {
     world.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-struct Fake(Arc<Mutex<World>>);
+/// A server with one or more fake keyboards.
+struct Fake(Vec<Arc<Mutex<World>>>);
 struct FakeLink(Arc<Mutex<World>>);
 
 impl Link for FakeLink {
     fn name(&self) -> String {
-        "Fake Keyboard".to_owned()
+        lock(&self.0).ident.name.clone()
+    }
+
+    fn ident(&self) -> DeviceIdent {
+        lock(&self.0).ident.clone()
     }
 
     fn led_names(&self) -> Vec<String> {
@@ -300,9 +374,21 @@ impl Link for FakeLink {
     }
 
     async fn set_leds(&mut self, colors: Vec<Color>) -> Result<()> {
-        let delay = lock(&self.0).set_leds_delay;
+        let (delay, hang) = {
+            let mut w = lock(&self.0);
+            let hang = w.hang_set_leds > 0;
+            w.hang_set_leds = w.hang_set_leds.saturating_sub(1);
+            (w.set_leds_delay, hang)
+        };
         tokio::time::sleep(delay).await;
+        if hang {
+            std::future::pending::<()>().await;
+        }
         let mut w = lock(&self.0);
+        let active = w.state.active.clone();
+        if !w.state.modes.iter().any(|m| m.name == active && m.per_led) {
+            w.effect_writes += 1;
+        }
         let mask = w.round_mask;
         let colors: Vec<Color> = colors
             .into_iter()
@@ -325,9 +411,19 @@ impl Link for FakeLink {
 impl Connector for Fake {
     type Link = FakeLink;
 
-    async fn connect(&self, _target: &Target) -> Result<(FakeLink, Names)> {
+    async fn connect(
+        &self,
+        _target: &Target,
+        exact: Option<&DeviceIdent>,
+    ) -> Result<(FakeLink, Names)> {
+        // The exact controller if asked for, else the first keyboard (lowest rank).
+        let picked = match exact {
+            Some(id) => self.0.iter().find(|w| &lock(w).ident == id),
+            None => self.0.iter().min_by_key(|w| lock(w).rank),
+        };
+        let world = Arc::clone(picked.ok_or_else(|| anyhow!("no such device"))?);
         let (delay, hangs, fail, refuse) = {
-            let mut w = lock(&self.0);
+            let mut w = lock(&world);
             w.connects.push(tokio::time::Instant::now());
             let fail = w.fail_connect > 0;
             w.fail_connect = w.fail_connect.saturating_sub(1);
@@ -343,7 +439,7 @@ impl Connector for Fake {
         if fail {
             bail!("handshake failed");
         }
-        Ok((FakeLink(Arc::clone(&self.0)), Vec::new()))
+        Ok((FakeLink(world), Vec::new()))
     }
 }
 
@@ -360,7 +456,7 @@ fn start_watched(world: &Arc<Mutex<World>>) -> (mpsc::UnboundedSender<Command>, 
     let (tx, rx) = mpsc::unbounded_channel();
     let statuses: Statuses = Arc::default();
     let seen = Arc::clone(&statuses);
-    tokio::spawn(run(Fake(Arc::clone(world)), rx, move |r: Report| {
+    tokio::spawn(run(Fake(vec![Arc::clone(world)]), rx, move |r: Report| {
         if let Report::Status(s) = r {
             seen.lock().unwrap_or_else(PoisonError::into_inner).push(s);
         }
@@ -644,3 +740,5 @@ async fn commands_behind_an_in_flight_connect_run_after_it() {
 mod audit;
 #[path = "lighting_tests_audit8.rs"]
 mod audit8;
+#[path = "lighting_tests_audit9.rs"]
+mod audit9;

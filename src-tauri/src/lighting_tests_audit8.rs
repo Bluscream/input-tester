@@ -472,9 +472,12 @@ async fn r8_quit_retries_are_spread_over_the_budget() {
     let gaps: Vec<Duration> = at.windows(2).map(|w| w[1] - w[0]).collect();
     assert!(gaps[0] >= Duration::from_millis(250), "{gaps:?}");
     assert!(gaps[1] >= Duration::from_secs(1), "{gaps:?}");
-    assert!(gaps[2] >= Duration::from_secs(2), "{gaps:?}");
-    assert!(
-        took >= Duration::from_millis(3250) && took <= END_BUDGET,
-        "{took:?}"
+    // Round 9: the next planned point (3.25 s) would leave too little room, so the last attempt
+    // starts at the reserve point instead: the budget minus room to connect and restore.
+    assert_eq!(
+        at[3] - at[0],
+        END_BUDGET.saturating_sub(ATTEMPT_RESERVE),
+        "{gaps:?}"
     );
+    assert!(took <= END_BUDGET, "{took:?}");
 }

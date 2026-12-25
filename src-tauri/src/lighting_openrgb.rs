@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow};
 use input_tester_core::device::usb_ids;
 use openrgb2::{Color, ColorMode, Controller, DeviceType, ModeData, ModeFlag, OpenRgbClient};
 
-use super::{Connector, DeviceState, Link, ModeInfo, Names, Target, Unreachable};
+use super::{Connector, DeviceIdent, DeviceState, Link, ModeInfo, Names, Target, Unreachable};
 
 const CLIENT_NAME: &str = "input-tester";
 /// Highest SDK protocol `openrgb2` 0.4 speaks. (Requesting 5 does not work: its handshake
@@ -45,6 +45,14 @@ impl From<&ModeData> for ModeInfo {
 impl Link for SdkLink {
     fn name(&self) -> String {
         self.controller.name().to_owned()
+    }
+
+    fn ident(&self) -> DeviceIdent {
+        DeviceIdent {
+            name: self.controller.name().to_owned(),
+            location: self.controller.location().to_owned(),
+            serial: self.controller.serial().to_owned(),
+        }
     }
 
     fn led_names(&self) -> Vec<String> {
@@ -102,7 +110,11 @@ impl Link for SdkLink {
 impl Connector for Sdk {
     type Link = SdkLink;
 
-    async fn connect(&self, target: &Target) -> Result<(SdkLink, Names)> {
+    async fn connect(
+        &self,
+        target: &Target,
+        exact: Option<&DeviceIdent>,
+    ) -> Result<(SdkLink, Names)> {
         let (host, port, device) = target;
         let (host, port, device) = (host.as_str(), *port, device.as_deref());
         let mut client = match OpenRgbClient::connect_to((host, port), PROTOCOL_VERSION).await {
@@ -144,13 +156,21 @@ impl Connector for Sdk {
         }
         let controller = controllers
             .into_iter()
-            .find(|c| match device {
-                Some(name) => c.name() == name,
-                None => c.device_type() == DeviceType::Keyboard,
+            .find(|c| match (exact, device) {
+                (Some(id), _) => {
+                    c.name() == id.name && c.location() == id.location && c.serial() == id.serial
+                }
+                (None, Some(name)) => c.name() == name,
+                (None, None) => c.device_type() == DeviceType::Keyboard,
             })
-            .ok_or_else(|| match device {
-                Some(name) => anyhow!("No OpenRGB device named {name:?}."),
-                None => anyhow!("OpenRGB reports no keyboard."),
+            .ok_or_else(|| match (exact, device) {
+                (Some(id), _) => anyhow!(
+                    "The OpenRGB device {:?} at {:?} is gone.",
+                    id.name,
+                    id.location
+                ),
+                (None, Some(name)) => anyhow!("No OpenRGB device named {name:?}."),
+                (None, None) => anyhow!("OpenRGB reports no keyboard."),
             })?;
         tracing::info!(
             device = controller.name(),
