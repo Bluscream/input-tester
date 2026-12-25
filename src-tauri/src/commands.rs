@@ -93,15 +93,21 @@ pub fn toggle_game(app: AppState<'_>) {
 #[tauri::command]
 pub fn set_game_window(window: tauri::WebviewWindow, icon: Option<Vec<u8>>) -> Result<(), String> {
     let app = window.app_handle();
-    let (image, title) = match icon {
+    let (image, title) = match &icon {
         Some(png) => (
-            Some(tauri::image::Image::from_bytes(&png).map_err(|e| e.to_string())?),
+            Some(tauri::image::Image::from_bytes(png).map_err(|e| e.to_string())?),
             "KeySweeper",
         ),
         None => (app.default_window_icon().cloned(), "Input Tester"),
     };
     if let Some(image) = image {
         window.set_icon(image).map_err(|e| e.to_string())?;
+    }
+    // `set_icon` only covers the title bar; the taskbar shows the big icon.
+    #[cfg(windows)]
+    {
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+        crate::taskbar_icon::set(hwnd.0, icon.as_deref())?;
     }
     window.set_title(title).map_err(|e| e.to_string())
 }

@@ -9,6 +9,8 @@ mod lighting;
 mod openrgb_setup;
 mod run;
 mod state;
+#[cfg(windows)]
+mod taskbar_icon;
 
 use std::{path::Path, sync::Arc};
 
