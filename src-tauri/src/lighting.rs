@@ -9,12 +9,14 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 const CLIENT_NAME: &str = "input-tester";
-/// SDK protocol requested (the server negotiates down if older). Deliberately 5, not 6:
-/// with 6, `openrgb2` waits for an acknowledgement after every LED update under a 1 s
-/// timeout, subscribes to pushed log/profile/plugin traffic, and a timeout firing mid-packet
-/// leaves the stream desynchronised (`expected OpenRGB magic value`). Version 5 LED updates
-/// are write-only, and nothing this app needs is missing from it.
-const PROTOCOL_VERSION: u32 = 5;
+/// Highest SDK protocol `openrgb2` 0.4 speaks. (Requesting 5 does not work: its handshake
+/// always negotiates with 6 and then misreads the replies.)
+///
+/// Known `openrgb2` weakness: on 6 every LED update waits for an acknowledgement under a 1 s
+/// timeout, and a timeout firing mid-packet leaves the stream desynchronised
+/// (`expected OpenRGB magic value`). The worker therefore never reuses a connection after an
+/// error and reconnects with backoff.
+const PROTOCOL_VERSION: u32 = 6;
 
 /// Reconnect delays after a lost connection; the last one repeats.
 const BACKOFF: [Duration; 6] = [
