@@ -1,22 +1,48 @@
 //! Windows: shows `--help`, `--version` and argument errors in a message box. The release
 //! binary is a GUI-subsystem program with no console, so printed text would go nowhere and an
-//! unknown argument would exit silently.
+//! unknown argument would exit silently. When the output does go somewhere (redirected to a
+//! file or pipe, as in a script running `--version`), no box is shown: it would block.
 #![allow(
     unsafe_code,
-    reason = "one MessageBoxW call, confined to this module, with a SAFETY note"
+    reason = "Win32 calls (standard handle query, MessageBoxW), confined to this module, each with a SAFETY note"
 )]
 
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW,
+use windows_sys::Win32::{
+    Foundation::INVALID_HANDLE_VALUE,
+    Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType},
+    System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE},
+    UI::WindowsAndMessaging::{
+        MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
+    },
 };
+
+/// Whether stdout (or stderr, for errors) leads somewhere: a file, pipe or console.
+fn output_goes_somewhere(error: bool) -> bool {
+    let which = if error {
+        STD_ERROR_HANDLE
+    } else {
+        STD_OUTPUT_HANDLE
+    };
+    // SAFETY: queries this process's standard handle; no pointers involved.
+    let handle = unsafe { GetStdHandle(which) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    // SAFETY: `handle` is a valid standard handle owned by the process for its lifetime.
+    unsafe { GetFileType(handle) != FILE_TYPE_UNKNOWN }
+}
 
 /// `text` as a NUL-terminated UTF-16 string.
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
-/// Shows `text` in a modal message box titled "Input Tester" (an error icon if `error`).
+/// Shows `text` in a modal message box titled "Input Tester" (an error icon if `error`), in
+/// front of other windows, unless the printed text already reaches a file, pipe or console.
 pub fn show(text: &str, error: bool) {
+    if output_goes_somewhere(error) {
+        return;
+    }
     let (text, title) = (wide(text.trim_end()), wide("Input Tester"));
     let icon = if error {
         MB_ICONERROR
@@ -30,7 +56,7 @@ pub fn show(text: &str, error: bool) {
             std::ptr::null_mut(),
             text.as_ptr(),
             title.as_ptr(),
-            MB_OK | icon,
+            MB_OK | icon | MB_SETFOREGROUND | MB_TOPMOST,
         );
     }
 }
