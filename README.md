@@ -33,25 +33,26 @@
 
 | | |
 | :--- | :--- |
-| 🖥️ **Every device, live** | A sidebar lists every keyboard, mouse, gamepad, wheel, joystick and pedal set, with hotplug and per-device progress. |
-| ⌨️ **Keyboard test** | A full ISO or ANSI layout, auto-detected, drawn on screen. Held and tested keys are marked, and the keyboard's real LED colours are mirrored on screen. |
-| 🌈 **RGB feedback** | Through [OpenRGB](https://openrgb.org), untested keys glow dim white and tested keys turn green. Colours, brightness and a background colour are configurable, and keys can stay lit or fade out after release. Your own lighting is restored afterwards. |
-| 🎮 **Controllers** | Xbox (XInput) pads, plus DirectInput-style wheels, joysticks and pedals. Sticks must reach both ends, and triggers and pedals their full travel. |
+| 🖥️ **Every device at once** | Every keyboard, mouse, gamepad, wheel, joystick and pedal set is drawn in one scrolling grid of cards, with hotplug and per-device progress. The sidebar jumps to and highlights a card. |
+| ⌨️ **Keyboard test** | A full ISO or ANSI layout, auto-detected, with media keys and volume knob. Held and tested keys are marked, and the keyboard's real LED colours are mirrored on screen. |
+| 🌈 **RGB feedback** | Through [OpenRGB](https://openrgb.org), pressed keys light up and fade, and during a test untested keys glow dim white and tested keys turn green. Colours, brightness and fading are configurable, and your own lighting is restored afterwards. Dropped connections reconnect automatically. |
+| 🧩 **OpenRGB setup help** | If OpenRGB is missing, the app offers to install it (winget, Flatpak, apt, dnf, pacman, rpm-ostree) or opens the download page; if it is installed but not running, it starts it with the SDK server. |
+| 🎮 **Controllers** | Xbox, PlayStation, Nintendo and Steam controller drawings, plus wheels, joysticks and pedals. Sticks, triggers and pedals only count once they have covered their full range. |
 | 🖱️ **Mice** | Each mouse separately: five buttons, movement, and vertical and horizontal scroll. |
-| 🔒 **Lock-down mode** | Optionally blocks keyboard and/or mouse input system-wide while testing, so Win, Alt+Tab and the like cannot get you out by accident. Fullscreen, always on top. |
-| 🌙 **Dark test screen** | A distraction-free fullscreen view, while the setup screen follows your system theme. |
+| ▶️ **Full Test** | Goes through every device in turn, advancing when one is complete, with Skip (Alt + S), Reset (Alt + R), End (Alt + E) and a results summary. |
+| 🔒 **Lock** | A header toggle that locks the keyboard to the app (other apps get no keys), always with a failsafe. Tests can also block keyboard and mouse system-wide, fullscreen and always on top. |
+| 💣 **KeySweeper** | Click the title for Minesweeper on your keyboard's LEDs: the main block, the number pad, or (start with Ins … PgDn) the whole keyboard. |
 
 ## 📸 Screenshots
 
-<p align="center">
-  <img src="docs/screenshots/setup.png" alt="Setup screen with the device list, keyboard view and settings" width="90%"><br>
-  <sub>Setup: device list, live keyboard mirror and settings</sub>
-</p>
+<details open>
+<summary>Show screenshots</summary>
 
-<p align="center">
-  <img src="docs/screenshots/test.png" alt="Fullscreen dark keyboard test in progress" width="90%"><br>
-  <sub>Running a keyboard test</sub>
-</p>
+| Screen | |
+| :--- | :---: |
+| **All devices at once**: keyboard (mirroring its OpenRGB LEDs) and mouse cards, sidebar with per-device progress | <img src="docs/screenshots/devices.png" alt="Every device's layout in one grid: keyboard with OpenRGB mirror and a mouse" width="640"> |
+
+</details>
 
 ## 📥 Download
 
@@ -64,16 +65,18 @@ Grab the latest build from **[Releases](https://github.com/Bluscream/input-teste
   `/dev/input` (the `input` group).
 
 For RGB feedback, run [OpenRGB](https://openrgb.org) with its SDK server enabled (default
-port 6742).
+port 6742). If it is missing or stopped, the app offers to install or start it.
 
 ## 🛟 Safety
 
 Blocking input is powerful, so there are several independent ways out:
 
-- **Ctrl + Q** or **Alt + F4** ends the test. At least one of them always stays on while
-  blocking is enabled.
-- A **failsafe** releases all input after a configurable time, at most **10 minutes**. It is
-  enforced inside the input layer itself, so it works even if the app hangs.
+- **Alt + E**, **Ctrl + Q** or **Alt + F4** ends the test and releases the Lock. Alt + E
+  always works; the other two can be switched off in Settings.
+- A **failsafe** releases all input (test blocking and the Lock) after a configurable time, at
+  most **10 minutes**. It is enforced inside the input layer itself, so it works even if the
+  app hangs.
+- If the app's input handling ever panics, it releases everything and keeps running.
 - Input is released automatically as soon as **every key or control has been tested**.
 - **Ctrl+Alt+Del** always works on Windows. On Linux, the kernel drops the input grab if the
   app crashes or is killed.
@@ -84,7 +87,7 @@ Blocking input is powerful, so there are several independent ways out:
 | :--- | :--- | :--- |
 | Keyboard capture and blocking | Low-level hooks | evdev with exclusive grab (Wayland and X11) |
 | Device list, per-mouse input | Raw Input | evdev |
-| Gamepads, wheels, joysticks | Windows.Gaming.Input via [gilrs](https://gitlab.com/gilrs-project/gilrs) | evdev via gilrs |
+| Gamepads, wheels, joysticks | XInput (Xbox pads), Windows.Gaming.Input via [gilrs](https://gitlab.com/gilrs-project/gilrs) | evdev via gilrs |
 | RGB lighting | OpenRGB SDK | OpenRGB SDK |
 
 > [!NOTE]
@@ -112,7 +115,7 @@ cargo test --workspace
 | :--- | :--- |
 | `crates/input-tester-core` | Key table, layouts, device model, test sessions, settings (pure logic, unit-tested) |
 | `crates/input-tester-capture` | OS input hooks and blocking, device discovery (Windows hooks and Raw Input, Linux evdev, gilrs) |
-| `src-tauri` | The app: state, OpenRGB lighting worker, commands |
+| `src-tauri` | The app: state, guided run, KeySweeper, OpenRGB lighting worker and setup banner (via [dep-install](https://github.com/Bluscream/dep-install)), commands |
 | `ui` | Web interface (TypeScript, no framework) |
 
 </details>
