@@ -128,7 +128,8 @@ body[data-phase="testing"] .devices { display: none; }
 .devices button.link:hover { color: var(--text); text-decoration: underline; }
 .devices li .dev-select {
   width: 100%; text-align: left; display: grid; grid-template-columns: 22px 1fr auto;
-  gap: 6px; align-items: center; border: 1px solid transparent; margin-bottom: 4px; padding: 6px 8px;
+  /* Right padding keeps the progress count clear of the hide button (×). */
+  gap: 6px; align-items: center; border: 1px solid transparent; margin-bottom: 4px; padding: 6px 30px 6px 8px;
 }
 .devices li button[aria-current="true"] { border-color: var(--accent); }
 .devices .dev-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
