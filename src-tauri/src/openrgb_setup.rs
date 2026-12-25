@@ -1,8 +1,11 @@
 //! Finding, installing and starting `OpenRGB` when the app cannot connect to it.
 //!
 //! Found, in this order: an SDK server that answers (or a device the lighting worker already
-//! talks to), a Flatpak, a binary on `PATH` (or the Windows install paths), then an `AppImage`
-//! in the usual folders (`~/AppImages`, `~/Applications`, `~/.local/bin`).
+//! talks to), a systemd user unit `openrgb.service` (Linux), a Flatpak, a binary on `PATH` (or
+//! the Windows install paths), then an `AppImage` in the usual folders (`~/AppImages`,
+//! `~/Applications`, `~/.local/bin`). Starting prefers the unit, so a user's own service setup
+//! (arguments, environment, restart policy) is used; files must be ELF programs (an `AppImage`
+//! is one), never launcher scripts.
 
 use std::ffi::OsStr;
 use std::net::{SocketAddr, TcpStream};
@@ -74,9 +77,11 @@ enum EnvFix {
     Set(String, String),
 }
 
-/// Variables an `AppImage`'s `AppRun` sets for the app (library and plugin paths, GTK and
-/// `GStreamer` module locations) that would break another program started from it.
-const APPIMAGE_VARS: [&str; 14] = [
+/// Variables describing the `AppImage` itself: never meaningful to a child.
+const APPIMAGE_SELF: [&str; 4] = ["APPDIR", "APPIMAGE", "ARGV0", "OWD"];
+/// Variables an `AppImage`'s `AppRun` may point into `$APPDIR` (library, plugin and module
+/// paths) that would break another program started from it.
+const APPIMAGE_PATHS: [&str; 12] = [
     "LD_LIBRARY_PATH",
     "LD_PRELOAD",
     "PYTHONHOME",
@@ -87,20 +92,22 @@ const APPIMAGE_VARS: [&str; 14] = [
     "QML2_IMPORT_PATH",
     "GSETTINGS_SCHEMA_DIR",
     "GI_TYPELIB_PATH",
-    "APPDIR",
-    "APPIMAGE",
-    "ARGV0",
-    "OWD",
+    "PATH",
+    "XDG_DATA_DIRS",
 ];
 const APPIMAGE_PREFIXES: [&str; 4] = ["GTK_", "GIO_", "GST_", "GDK_PIXBUF_"];
-/// Search paths the `AppRun` prepends `$APPDIR` entries to.
-const APPIMAGE_LISTS: [&str; 2] = ["PATH", "XDG_DATA_DIRS"];
+/// Search paths that get duplicates once the `$APPDIR` entries in front are gone.
+const DEDUP_LISTS: [&str; 2] = ["PATH", "XDG_DATA_DIRS"];
 /// Where some `AppRun` scripts keep a variable's value from before the `AppImage` started.
 const ORIGINAL_PREFIX: &str = "APPIMAGE_ORIGINAL_";
 
 /// How to undo the `AppImage` environment for a child process: nothing unless this process
-/// runs from an `AppImage` (`APPDIR` or `APPIMAGE` set). Variables are put back to their saved
-/// original where the `AppRun` kept one, else removed; search paths lose their `$APPDIR` entries.
+/// runs from an `AppImage` (`APPDIR` or `APPIMAGE` set).
+///
+/// A variable is put back to its saved original where the `AppRun` kept one. Otherwise only
+/// what points into `$APPDIR` goes: path-list entries inside it are dropped (a user's own
+/// `LD_LIBRARY_PATH` entries stay), and a variable left empty is removed. Values that are not
+/// `$APPDIR` paths (`GTK_THEME`, `GTK_IM_MODULE`) stay as they are.
 fn appimage_env_fixes(vars: &[(String, String)]) -> Vec<EnvFix> {
     let get = |name: &str| {
         vars.iter()
@@ -117,33 +124,60 @@ fn appimage_env_fixes(vars: &[(String, String)]) -> Vec<EnvFix> {
         if name.starts_with(ORIGINAL_PREFIX) {
             continue;
         }
-        let set_by_apprun = APPIMAGE_VARS.contains(&name.as_str())
+        if APPIMAGE_SELF.contains(&name.as_str()) {
+            fixes.push(EnvFix::Remove(name.clone()));
+            continue;
+        }
+        let touched = APPIMAGE_PATHS.contains(&name.as_str())
             || APPIMAGE_PREFIXES.iter().any(|p| name.starts_with(p));
-        if set_by_apprun {
-            fixes.push(original(name).map_or_else(
-                || EnvFix::Remove(name.clone()),
-                |v| EnvFix::Set(name.clone(), v),
-            ));
-        } else if APPIMAGE_LISTS.contains(&name.as_str()) {
-            if let Some(v) = original(name) {
-                fixes.push(EnvFix::Set(name.clone(), v));
-                continue;
+        if !touched {
+            continue;
+        }
+        if let Some(v) = original(name) {
+            fixes.push(EnvFix::Set(name.clone(), v));
+            continue;
+        }
+        let Some(appdir) = appdir else { continue };
+        let mut kept: Vec<&str> = Vec::new();
+        for entry in value.split(':') {
+            let duplicate = DEDUP_LISTS.contains(&name.as_str()) && kept.contains(&entry);
+            if !entry.starts_with(appdir) && !duplicate {
+                kept.push(entry);
             }
-            let Some(appdir) = appdir else { continue };
-            let kept: Vec<&str> = value
-                .split(':')
-                .filter(|entry| !entry.starts_with(appdir))
-                .collect();
-            if kept.len() != value.split(':').count() {
-                fixes.push(if kept.is_empty() {
-                    EnvFix::Remove(name.clone())
-                } else {
-                    EnvFix::Set(name.clone(), kept.join(":"))
-                });
-            }
+        }
+        let joined = kept.join(":");
+        if joined != *value {
+            fixes.push(if kept.iter().all(|e| e.is_empty()) {
+                EnvFix::Remove(name.clone())
+            } else {
+                EnvFix::Set(name.clone(), joined)
+            });
         }
     }
     fixes
+}
+
+/// Whether `path` is an ELF program (`AppImage`s are), not a launcher script or other file.
+fn is_elf(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok_and(|()| magic == *b"\x7fELF")
+}
+
+/// The systemd user unit `start` prefers when it exists.
+const SYSTEMD_UNIT: &str = "openrgb.service";
+
+/// Whether the user's systemd instance has an `openrgb.service` unit.
+fn systemd_unit() -> bool {
+    cfg!(target_os = "linux")
+        && Command::new("systemctl")
+            .args(["--user", "cat", SYSTEMD_UNIT])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
 }
 
 /// The first executable `OpenRGB` `AppImage` in `dirs`, by file name order.
@@ -154,7 +188,7 @@ fn appimage_in(dirs: &[PathBuf]) -> Option<PathBuf> {
             .filter_map(Result::ok)
             .filter(|e| is_openrgb_appimage(&e.file_name()))
             .map(|e| e.path())
-            .filter(|p| is_executable(p))
+            .filter(|p| is_executable(p) && is_elf(p))
             .collect();
         found.sort();
         found.into_iter().next()
@@ -184,10 +218,12 @@ fn answers(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
 }
 
-/// How to start `OpenRGB`: an installed package first, else a found `AppImage`.
+/// How to start `OpenRGB` directly: an installed package first (when its program is an ELF
+/// file, not a wrapper script), else a found `AppImage`.
 fn launch_command() -> Option<Command> {
     OPENRGB
         .launch_command()
+        .filter(|cmd| is_elf(Path::new(cmd.get_program())))
         .or_else(|| appimage().map(Command::new))
 }
 
@@ -198,7 +234,7 @@ pub fn view(addr: Option<SocketAddr>, connected: bool) -> SetupView {
     let running = connected || addr.is_some_and(answers);
     SetupView {
         running,
-        installed: running || OPENRGB.is_installed() || appimage().is_some(),
+        installed: running || systemd_unit() || OPENRGB.is_installed() || appimage().is_some(),
         plans: plans()
             .iter()
             .map(|p| PlanView {
@@ -252,6 +288,20 @@ pub fn start(addr: SocketAddr) -> Result<(), String> {
     if answers(addr) {
         return Ok(());
     }
+    if systemd_unit() {
+        // The user's own unit knows how OpenRGB should run (its arguments, environment).
+        tracing::info!(unit = SYSTEMD_UNIT, "starting OpenRGB through systemd");
+        let status = Command::new("systemctl")
+            .args(["--user", "start", SYSTEMD_UNIT])
+            .status()
+            .map_err(|e| format!("could not run systemctl: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "systemctl --user start {SYSTEMD_UNIT} failed ({status})"
+            ));
+        }
+        return wait_for(addr);
+    }
     // A fixed program and one fixed argument: nothing passes through a shell.
     let mut cmd = launch_command().ok_or("OpenRGB was not found")?;
     cmd.arg("--server");
@@ -268,6 +318,11 @@ pub fn start(addr: SocketAddr) -> Result<(), String> {
     tracing::info!(program = ?cmd.get_program(), "starting OpenRGB");
     cmd.spawn()
         .map_err(|e| format!("could not start OpenRGB: {e}"))?;
+    wait_for(addr)
+}
+
+/// Waits (up to 20 s) until the SDK server at `addr` answers.
+fn wait_for(addr: SocketAddr) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if answers(addr) {
@@ -315,13 +370,19 @@ mod tests {
         for dir in [&empty, &apps] {
             std::fs::create_dir_all(dir)?;
         }
-        let write = |path: &Path, mode: u32| -> std::io::Result<()> {
-            std::fs::write(path, b"")?;
+        let write = |path: &Path, body: &[u8], mode: u32| -> std::io::Result<()> {
+            std::fs::write(path, body)?;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
         };
-        write(&empty.join("OpenRGB.AppImage"), 0o644)?; // not executable: ignored
-        write(&apps.join("openrgb-b.AppImage"), 0o755)?;
-        write(&apps.join("openrgb-a.AppImage"), 0o755)?;
+        let elf = b"\x7fELF\x02\x01\x01\0AI\x02";
+        write(&empty.join("OpenRGB.AppImage"), elf, 0o644)?; // not executable: ignored
+        write(
+            &empty.join("openrgb-0.AppImage"),
+            b"#!/bin/sh\nexec x\n",
+            0o755,
+        )?; // a script
+        write(&apps.join("openrgb-b.AppImage"), elf, 0o755)?;
+        write(&apps.join("openrgb-a.AppImage"), elf, 0o755)?;
         let found = appimage_in(&[empty, apps.clone(), root.join("missing")]);
         std::fs::remove_dir_all(&root)?;
         assert_eq!(found, Some(apps.join("openrgb-a.AppImage")));
@@ -346,16 +407,23 @@ mod tests {
             ("APPDIR", "/tmp/.mount_inputX"),
             ("APPIMAGE", "/home/u/AppImages/input-tester.appimage"),
             ("GTK_PATH", "/tmp/.mount_inputX//usr/lib/gtk-3.0"),
+            ("GTK_THEME", "Adwaita:light"),
+            ("GTK_IM_MODULE", "ibus"),
             (
                 "GDK_PIXBUF_MODULE_FILE",
                 "/tmp/.mount_inputX//usr/lib/loaders.cache",
             ),
             ("GIO_MODULE_DIR", "/tmp/.mount_inputX//usr/lib/gio/modules"),
-            ("LD_LIBRARY_PATH", "/tmp/.mount_inputX/usr/lib"),
-            ("APPIMAGE_ORIGINAL_LD_LIBRARY_PATH", "/opt/mine"),
+            (
+                "LD_LIBRARY_PATH",
+                "/tmp/.mount_inputX/usr/lib:/opt/cuda/lib64",
+            ),
+            ("PYTHONPATH", "/tmp/.mount_inputX/usr/lib/python3"),
+            ("APPIMAGE_ORIGINAL_QT_PLUGIN_PATH", "/opt/qt/plugins"),
+            ("QT_PLUGIN_PATH", "/tmp/.mount_inputX/usr/plugins"),
             (
                 "XDG_DATA_DIRS",
-                "/tmp/.mount_inputX/usr/share:/usr/share:/usr/local/share",
+                "/tmp/.mount_inputX/usr/share:/usr/share:/usr/local/share:/usr/share",
             ),
             ("PATH", "/usr/bin:/bin"),
             ("HOME", "/home/u"),
@@ -366,14 +434,29 @@ mod tests {
             EnvFix::Remove("GTK_PATH".into()),
             EnvFix::Remove("GDK_PIXBUF_MODULE_FILE".into()),
             EnvFix::Remove("GIO_MODULE_DIR".into()),
-            EnvFix::Set("LD_LIBRARY_PATH".into(), "/opt/mine".into()),
+            EnvFix::Set("LD_LIBRARY_PATH".into(), "/opt/cuda/lib64".into()),
+            EnvFix::Remove("PYTHONPATH".into()),
+            EnvFix::Set("QT_PLUGIN_PATH".into(), "/opt/qt/plugins".into()),
             EnvFix::Set("XDG_DATA_DIRS".into(), "/usr/share:/usr/local/share".into()),
         ];
         assert_eq!(
             appimage_env_fixes(&env),
             expect,
-            "PATH and HOME are left alone"
+            "user-facing GTK values, PATH and HOME are left alone"
         );
+    }
+
+    #[test]
+    fn elf_files_only() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("it-elf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let (elf, script) = (dir.join("elf"), dir.join("script"));
+        std::fs::write(&elf, b"\x7fELF\x02\x01")?;
+        std::fs::write(&script, b"#!/bin/sh\n")?;
+        let result = (is_elf(&elf), is_elf(&script), is_elf(&dir.join("missing")));
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(result, (true, false, false));
+        Ok(())
     }
 
     #[test]
