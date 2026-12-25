@@ -119,13 +119,29 @@ impl Capability {
 }
 
 /// What the device grouping keeps per node.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct NodeTraits {
-    mouse: bool,
+    keys: Capability,
+    pointer: Capability,
+    boot: Boot,
+    /// The USB interface (the `inputN` end of `phys`), to tell interfaces apart.
+    interface: String,
+}
+
+impl NodeTraits {
+    fn mouse(&self) -> bool {
+        self.pointer.any()
+    }
+
     /// A full keyboard on a boot-keyboard interface.
-    boot_keyboard: bool,
+    fn boot_keyboard(&self) -> bool {
+        self.keys == Capability::Full && self.boot == Boot::Keyboard
+    }
+
     /// A full pointer on a boot-mouse interface.
-    boot_mouse: bool,
+    fn boot_mouse(&self) -> bool {
+        self.pointer == Capability::Full && self.boot == Boot::Mouse
+    }
 }
 
 impl Node {
@@ -201,11 +217,31 @@ impl Group {
         self.nodes.values().any(pick)
     }
 
+    /// A full pointer on an interface other than the boot keyboard's, where no node has a full
+    /// key block: a dongle's mouse function that is not a boot mouse. (A gaming mouse's macro
+    /// interface has the full key block, and no boot keyboard anyway.)
+    fn separate_pointer(&self) -> bool {
+        let keyboard_ifaces: Vec<&str> = self
+            .nodes
+            .values()
+            .filter(|n| n.boot_keyboard())
+            .map(|n| n.interface.as_str())
+            .collect();
+        self.nodes.values().any(|n| {
+            n.pointer == Capability::Full
+                && !keyboard_ifaces.contains(&n.interface.as_str())
+                && !self
+                    .nodes
+                    .values()
+                    .any(|o| o.interface == n.interface && o.keys == Capability::Full)
+        })
+    }
+
     /// A combined receiver: a real keyboard and a real pointer on boot interfaces, and a name
     /// that does not say what it is (see the module docs).
     fn combined(&self) -> bool {
-        self.has(|n| n.boot_keyboard)
-            && self.has(|n| n.boot_mouse)
+        self.has(NodeTraits::boot_keyboard)
+            && (self.has(NodeTraits::boot_mouse) || self.separate_pointer())
             && kind_from_name(self.name.as_deref()).is_none()
     }
 
@@ -231,7 +267,7 @@ impl Group {
         }
         vec![Entry {
             id: DeviceId(self.key.clone()),
-            kind: physical_kind(self.name.as_deref(), self.has(|n| n.mouse)),
+            kind: physical_kind(self.name.as_deref(), self.has(NodeTraits::mouse)),
             name: self.name.clone(),
         }]
     }
@@ -314,10 +350,16 @@ impl Registry {
             vendor: node.vendor,
             product: node.product,
         });
+        let interface = node
+            .phys
+            .rsplit_once('/')
+            .map_or("", |(_, last)| last)
+            .to_owned();
         let traits = NodeTraits {
-            mouse: node.pointer.any(),
-            boot_keyboard: node.keys == Capability::Full && node.boot == Boot::Keyboard,
-            boot_mouse: node.pointer == Capability::Full && node.boot == Boot::Mouse,
+            keys: node.keys,
+            pointer: node.pointer,
+            boot: node.boot,
+            interface,
         };
         group.nodes.insert(path.to_owned(), traits);
         let name = tidy_name(&node.name);
@@ -715,6 +757,58 @@ mod tests {
         let events = r.remove(Path::new("/m"));
         assert_eq!(removed(&events), [format!("{base}#mouse")]);
         assert_eq!(infos(&events)[0].kind, DeviceKind::Keyboard);
+    }
+
+    #[test]
+    fn a_dongle_with_a_non_boot_pointer_is_split() {
+        // Boot keyboard on interface 0; the mouse on a vendor (non-boot) interface 1 that has
+        // no key block of its own.
+        let mut r = Registry::default();
+        let (ids, phys) = ((0x25A7, 0xFA23), "usb-4");
+        let name = "2.4G Wireless Receiver";
+        let keys = on(
+            Boot::Keyboard,
+            node(name, &format!("{phys}/input0"), ids, true, false),
+        );
+        let mouse = on(
+            Boot::None,
+            node(name, &format!("{phys}/input1"), ids, false, true),
+        );
+        let events = r.add_all([(Path::new("/k"), &keys), (Path::new("/m"), &mouse)]);
+        let kinds: Vec<DeviceKind> = infos(&events).into_iter().map(|i| i.kind).collect();
+        assert_eq!(kinds, [DeviceKind::Keyboard, DeviceKind::Mouse]);
+    }
+
+    #[test]
+    fn a_pointer_beside_a_full_key_block_does_not_split() {
+        // Same shape, but interface 1 also carries a full key block (macro-style): one device.
+        let mut r = Registry::default();
+        let (ids, phys) = ((0x25A7, 0xFA23), "usb-4");
+        let name = "2.4G Wireless Receiver";
+        let events = r.add_all([
+            (
+                Path::new("/k"),
+                &on(
+                    Boot::Keyboard,
+                    node(name, &format!("{phys}/input0"), ids, true, false),
+                ),
+            ),
+            (
+                Path::new("/m"),
+                &on(
+                    Boot::None,
+                    node(name, &format!("{phys}/input1"), ids, false, true),
+                ),
+            ),
+            (
+                Path::new("/x"),
+                &on(
+                    Boot::None,
+                    node(name, &format!("{phys}/input1"), ids, true, false),
+                ),
+            ),
+        ]);
+        assert_eq!(infos(&events).len(), 1, "{events:?}");
     }
 
     #[test]
