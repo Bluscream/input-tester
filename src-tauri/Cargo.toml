@@ -5,6 +5,7 @@ repository = "https://github.com/Bluscream/input-tester"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

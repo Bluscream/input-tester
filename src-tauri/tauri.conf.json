@@ -30,10 +30,31 @@
       "icons/32x32.png",
       "icons/64x64.png",
       "icons/128x128.png",
-      "icons/128x128@2x.png",
+      "icons/256x256.png",
       "icons/icon.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "publisher": "Bluscream",
+    "homepage": "https://github.com/Bluscream/input-tester",
+    "category": "Utility",
+    "license": "MIT",
+    "copyright": "© Bluscream",
+    "shortDescription": "Tests every keyboard, mouse, gamepad, wheel and joystick",
+    "longDescription": "Tests every plugged-in input device (keyboards, mice, gamepads, wheels, joysticks), with per-key RGB feedback through OpenRGB. Reads input devices directly (evdev on Linux; the user needs access to /dev/input, usually the input group).",
+    "linux": {
+      "deb": {
+        "depends": [
+          "libsoup-3.0-0",
+          "libjavascriptcoregtk-4.1-0",
+          "libudev1",
+          "libdbus-1-3",
+          "libgdk-pixbuf-2.0-0",
+          "libcairo2",
+          "libglib2.0-0",
+          "libgstreamer1.0-0"
+        ]
+      }
+    }
   }
 }
