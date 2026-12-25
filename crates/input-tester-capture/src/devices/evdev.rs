@@ -2,9 +2,18 @@
 //!
 //! The backend (`crate::linux`) already opens every keyboard and mouse node under `/dev/input`
 //! (with hotplug through inotify), so it reports each node here instead of a second reader
-//! opening them again. Nodes are grouped into physical devices by USB vendor and product id,
-//! the same way Raw Input groups interfaces on Windows, so ids (`usb:320f:505b`) and hidden
-//! lists carry over between platforms.
+//! opening them again.
+//!
+//! Nodes are grouped into physical devices by bus and physical path: the kernel's `phys`
+//! without its `/inputN` interface suffix (the USB port), or the device address (`uniq`) on
+//! Bluetooth, where `phys` names the adapter. Ids read `usb:320f:505b@usb-0000:00:14.0-2`: the
+//! USB ids (for `OpenRGB` naming) plus where the device sits, so two identical keyboards are two
+//! entries. Windows ids have no `@…` part; a hidden-list entry without one hides every device
+//! with those USB ids (see the app's device list), so lists carry over between platforms.
+//!
+//! A combined receiver (keyboard and mouse nodes, and a name that says neither) is listed as a
+//! keyboard and a mouse (`…#mouse`), so both can be tested; otherwise the name decides
+//! ([`physical_kind`]), and a mouse's macro-key interface stays part of the mouse.
 //!
 //! Virtual nodes (an empty `phys`, or bus `BUS_VIRTUAL`: uinput devices made by remappers like
 //! xremap or keyd, ydotool, or streaming hosts like Sunshine's libvirtualhid) are not listed:
@@ -13,19 +22,24 @@
 //! used, credited to the selected device (see [`DeviceEvent::Unattributed`]).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError, mpsc::Sender},
 };
 
 use input_tester_core::device::{
-    ControlEvent, DeviceId, DeviceInfo, DeviceKind, MOUSE_BUTTONS, display_name, physical_kind,
+    ControlEvent, DeviceId, DeviceInfo, DeviceKind, MOUSE_BUTTONS, display_name, kind_from_name,
+    physical_kind,
 };
 
 use super::DeviceEvent;
 
-/// `BUS_VIRTUAL` from `linux/input.h`.
+/// Bus types from `linux/input.h`.
+const BUS_USB: u16 = 0x03;
+const BUS_BLUETOOTH: u16 = 0x05;
 const BUS_VIRTUAL: u16 = 0x06;
+const BUS_I8042: u16 = 0x11;
+const BUS_RS232: u16 = 0x13;
 const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
 const REL_X: u16 = 0x00;
@@ -37,6 +51,8 @@ const BUTTONS: [u16; 5] = [0x110, 0x111, 0x112, 0x113, 0x114];
 /// `BTN_FORWARD` / `BTN_BACK`: some mice report their side buttons with these instead.
 const BTN_FORWARD: u16 = 0x115;
 const BTN_BACK: u16 = 0x116;
+/// Suffix of the mouse half of a combined receiver's id.
+const MOUSE_SUFFIX: &str = "#mouse";
 
 /// What the backend knows about one event node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +60,8 @@ pub(crate) struct Node {
     pub name: String,
     /// The kernel's physical path (`usb-0000:00:14.0-2/input0`); empty for uinput devices.
     pub phys: String,
+    /// The kernel's unique id: a serial number, or the device address on Bluetooth.
+    pub uniq: String,
     pub bus: u16,
     pub vendor: u16,
     pub product: u16,
@@ -57,50 +75,135 @@ impl Node {
         self.phys.trim().is_empty() || self.bus == BUS_VIRTUAL
     }
 
-    /// The physical device this node belongs to: its USB ids where it has them, else its
-    /// physical path without the interface suffix.
+    fn has_ids(&self) -> bool {
+        self.vendor != 0 || self.product != 0
+    }
+
+    /// The physical device this node belongs to (also its device id).
     fn group_key(&self) -> String {
-        if self.vendor != 0 || self.product != 0 {
-            format!("usb:{:04x}:{:04x}", self.vendor, self.product)
+        let prefix = match self.bus {
+            BUS_USB => "usb".to_owned(),
+            BUS_BLUETOOTH => "bluetooth".to_owned(),
+            BUS_I8042 => "i8042".to_owned(),
+            BUS_RS232 => "serio".to_owned(),
+            bus => format!("bus{bus:02x}"),
+        };
+        let uniq = self.uniq.trim();
+        let place = if self.bus == BUS_BLUETOOTH && !uniq.is_empty() {
+            uniq.to_ascii_lowercase()
         } else {
-            let port = self.phys.rsplit_once('/').map_or(&*self.phys, |(p, _)| p);
-            format!("evdev:{port}")
+            let phys = self.phys.trim();
+            match phys.rsplit_once('/') {
+                Some((port, last)) if last.starts_with("input") => port.to_owned(),
+                _ => phys.to_owned(),
+            }
+        };
+        if self.has_ids() {
+            format!("{prefix}:{:04x}:{:04x}@{place}", self.vendor, self.product)
+        } else {
+            format!("{prefix}@{place}")
         }
     }
 }
 
-/// One physical device and the nodes it has.
+/// Drops a repeated first word (`SteelSeries SteelSeries Rival 3`): some devices repeat the
+/// vendor.
+fn tidy_name(name: &str) -> String {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    match words.as_slice() {
+        [first, second, rest @ ..] if first.eq_ignore_ascii_case(second) => std::iter::once(*first)
+            .chain(rest.iter().copied())
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => words.join(" "),
+    }
+}
+
+/// One physical device and its nodes (keyboard/mouse capabilities per node).
 #[derive(Debug)]
 struct Group {
-    id: DeviceId,
-    nodes: HashSet<PathBuf>,
-    has_mouse: bool,
+    key: String,
+    nodes: HashMap<PathBuf, (bool, bool)>,
     /// The shortest node name: interfaces add suffixes ("… Keyboard", "… Mouse").
     name: Option<String>,
     vendor: u16,
     product: u16,
 }
 
+/// One device list entry of a group.
+struct Entry {
+    id: DeviceId,
+    kind: DeviceKind,
+    name: Option<String>,
+}
+
 impl Group {
-    fn added(&self) -> DeviceEvent {
-        let kind = physical_kind(self.name.as_deref(), self.has_mouse);
+    fn has(&self, pick: fn(&(bool, bool)) -> bool) -> bool {
+        self.nodes.values().any(pick)
+    }
+
+    /// Keyboard and mouse nodes under a name that says neither: a combined receiver.
+    fn combined(&self) -> bool {
+        self.has(|n| n.0) && self.has(|n| n.1) && kind_from_name(self.name.as_deref()).is_none()
+    }
+
+    fn mouse_id(&self) -> DeviceId {
+        DeviceId(format!("{}{MOUSE_SUFFIX}", self.key))
+    }
+
+    fn entries(&self) -> Vec<Entry> {
+        if self.combined() {
+            let half = |part: &str| self.name.as_ref().map(|n| format!("{n} ({part})"));
+            return vec![
+                Entry {
+                    id: DeviceId(self.key.clone()),
+                    kind: DeviceKind::Keyboard,
+                    name: half("keyboard"),
+                },
+                Entry {
+                    id: self.mouse_id(),
+                    kind: DeviceKind::Mouse,
+                    name: half("mouse"),
+                },
+            ];
+        }
+        vec![Entry {
+            id: DeviceId(self.key.clone()),
+            kind: physical_kind(self.name.as_deref(), self.has(|n| n.1)),
+            name: self.name.clone(),
+        }]
+    }
+
+    fn added(&self) -> Vec<DeviceEvent> {
         let ids = (self.vendor != 0 || self.product != 0).then_some((self.vendor, self.product));
         let (vendor_id, product_id) = ids.unzip();
-        DeviceEvent::Added {
-            info: DeviceInfo {
-                id: self.id.clone(),
-                kind,
-                name: display_name(self.name.as_deref(), kind, vendor_id, product_id),
-                backend: "evdev",
-                vendor_id,
-                product_id,
-            },
-            buttons: if kind == DeviceKind::Mouse {
-                MOUSE_BUTTONS.to_vec()
-            } else {
-                Vec::new()
-            },
-            axes: Vec::new(),
+        self.entries()
+            .into_iter()
+            .map(|e| DeviceEvent::Added {
+                info: DeviceInfo {
+                    id: e.id,
+                    kind: e.kind,
+                    name: display_name(e.name.as_deref(), e.kind, vendor_id, product_id),
+                    backend: "evdev",
+                    vendor_id,
+                    product_id,
+                },
+                buttons: if e.kind == DeviceKind::Mouse {
+                    MOUSE_BUTTONS.to_vec()
+                } else {
+                    Vec::new()
+                },
+                axes: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// The entry a node's keys (`mouse == false`) or mouse input count for.
+    fn source(&self, mouse: bool) -> DeviceId {
+        if mouse && self.combined() {
+            self.mouse_id()
+        } else {
+            DeviceId(self.key.clone())
         }
     }
 }
@@ -108,56 +211,103 @@ impl Group {
 /// Physical devices by group key, and which group each node is in.
 #[derive(Debug, Default)]
 pub(crate) struct Registry {
-    groups: HashMap<String, Group>,
+    groups: BTreeMap<String, Group>,
     group_of: HashMap<PathBuf, String>,
 }
 
 impl Registry {
-    /// Records a node. Returns the device id its input counts for (`None` for virtual nodes)
-    /// and the device's new or updated `Added` event.
-    pub(crate) fn add(
-        &mut self,
-        path: &Path,
-        node: &Node,
-    ) -> (Option<DeviceId>, Option<DeviceEvent>) {
+    fn ids_of(&self, key: &str) -> Vec<DeviceId> {
+        self.groups
+            .get(key)
+            .map_or_default(|g| g.entries().into_iter().map(|e| e.id).collect())
+    }
+
+    /// The events that bring a listener from `before` (the group's old entries) to now.
+    fn diff(&self, key: &str, before: &[DeviceId]) -> Vec<DeviceEvent> {
+        let now = self.groups.get(key).map_or_default(Group::added);
+        let mut events: Vec<DeviceEvent> = before
+            .iter()
+            .filter(|id| {
+                !now.iter()
+                    .any(|e| matches!(e, DeviceEvent::Added { info, .. } if &info.id == *id))
+            })
+            .cloned()
+            .map(DeviceEvent::Removed)
+            .collect();
+        events.extend(now);
+        events
+    }
+
+    /// Records a node without reporting it; returns its group key (`None` if not listed).
+    fn insert(&mut self, path: &Path, node: &Node) -> Option<String> {
         if node.is_virtual() || !(node.keyboard || node.mouse) {
-            return (None, None);
+            return None;
         }
         let key = node.group_key();
         self.group_of.insert(path.to_owned(), key.clone());
         let group = self.groups.entry(key.clone()).or_insert_with(|| Group {
-            id: DeviceId(key),
-            nodes: HashSet::new(),
-            has_mouse: false,
+            key: key.clone(),
+            nodes: HashMap::new(),
             name: None,
             vendor: node.vendor,
             product: node.product,
         });
-        group.nodes.insert(path.to_owned());
-        group.has_mouse |= node.mouse;
-        let name = node.name.trim();
+        group
+            .nodes
+            .insert(path.to_owned(), (node.keyboard, node.mouse));
+        let name = tidy_name(&node.name);
         if !name.is_empty() && group.name.as_ref().is_none_or(|n| name.len() < n.len()) {
-            group.name = Some(name.to_owned());
+            group.name = Some(name);
         }
-        (Some(group.id.clone()), Some(group.added()))
+        Some(key)
     }
 
-    /// Forgets a node; reports its device as removed once its last node is gone.
-    pub(crate) fn remove(&mut self, path: &Path) -> Option<DeviceEvent> {
-        let key = self.group_of.remove(path)?;
-        let group = self.groups.get_mut(&key)?;
-        group.nodes.remove(path);
-        if !group.nodes.is_empty() {
-            return None;
+    /// Records nodes; returns the events for the devices they changed, each in its final state.
+    pub(crate) fn add_all<'a>(
+        &mut self,
+        nodes: impl IntoIterator<Item = (&'a Path, &'a Node)>,
+    ) -> Vec<DeviceEvent> {
+        let mut before: BTreeMap<String, Vec<DeviceId>> = BTreeMap::new();
+        for (path, node) in nodes {
+            if node.is_virtual() {
+                continue;
+            }
+            let key = node.group_key();
+            let old = self.ids_of(&key);
+            before.entry(key).or_insert(old);
+            self.insert(path, node);
         }
-        let id = group.id.clone();
-        self.groups.remove(&key);
-        Some(DeviceEvent::Removed(id))
+        before
+            .iter()
+            .flat_map(|(key, old)| self.diff(key, old))
+            .collect()
+    }
+
+    /// Forgets a node; its device is reported removed once its last node is gone (a combined
+    /// receiver losing one half becomes a single device again).
+    pub(crate) fn remove(&mut self, path: &Path) -> Vec<DeviceEvent> {
+        let Some(key) = self.group_of.remove(path) else {
+            return Vec::new();
+        };
+        let before = self.ids_of(&key);
+        if let Some(group) = self.groups.get_mut(&key) {
+            group.nodes.remove(path);
+            if group.nodes.is_empty() {
+                self.groups.remove(&key);
+            }
+        }
+        self.diff(&key, &before)
+    }
+
+    /// The device a node's keys (`mouse == false`) or mouse input count for.
+    pub(crate) fn source(&self, path: &Path, mouse: bool) -> Option<DeviceId> {
+        let key = self.group_of.get(path)?;
+        Some(self.groups.get(key)?.source(mouse))
     }
 
     /// `Added` events for every device present, for a monitor that starts late.
     fn snapshot(&self) -> Vec<DeviceEvent> {
-        self.groups.values().map(Group::added).collect()
+        self.groups.values().flat_map(Group::added).collect()
     }
 }
 
@@ -211,41 +361,47 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
 }
 
 impl State {
-    fn send(&self, event: DeviceEvent) {
+    fn send_all(&self, events: Vec<DeviceEvent>) {
         if let Some((_, sink)) = &self.sink {
-            // A closed receiver means the monitor's owner is going away.
-            let _ = sink.send(event);
+            for event in events {
+                // A closed receiver means the monitor's owner is going away.
+                let _ = sink.send(event);
+            }
         }
     }
 }
 
-/// The backend opened a node. Returns the device id its input counts for.
-pub(crate) fn node_added(path: &Path, node: &Node) -> Option<DeviceId> {
+/// The backend opened nodes (all present ones at start, or one hotplugged node).
+pub(crate) fn nodes_added(nodes: &[(PathBuf, Node)]) {
     with_state(|s| {
-        let (id, event) = s.registry.add(path, node);
-        if let Some(event) = event {
-            s.send(event);
-        }
-        id
-    })
+        let events = s
+            .registry
+            .add_all(nodes.iter().map(|(p, n)| (p.as_path(), n)));
+        s.send_all(events);
+    });
 }
 
 /// The backend closed a node (unplugged, or the hook stopped).
 pub(crate) fn node_removed(path: &Path) {
     with_state(|s| {
-        if let Some(event) = s.registry.remove(path) {
-            s.send(event);
-        }
+        let events = s.registry.remove(path);
+        s.send_all(events);
     });
 }
 
+/// The listed device a node's keys count for; `None` for virtual nodes.
+pub(crate) fn key_source(path: &Path) -> Option<DeviceId> {
+    with_state(|s| s.registry.source(path, false))
+}
+
 /// A mouse event from a node: credited to its device, or to the selected one for virtual nodes.
-pub(crate) fn node_input(device: Option<&DeviceId>, event: ControlEvent) {
+pub(crate) fn node_input(path: &Path, event: ControlEvent) {
     with_state(|s| {
-        s.send(match device {
-            Some(id) => DeviceEvent::Input(id.clone(), event),
+        let event = match s.registry.source(path, true) {
+            Some(id) => DeviceEvent::Input(id, event),
             None => DeviceEvent::Unattributed(event),
-        });
+        };
+        s.send_all(vec![event]);
     });
 }
 
@@ -283,11 +439,14 @@ impl Drop for Monitor {
 mod tests {
     use super::*;
 
+    const EVISION: &str = "usb-0000:00:14.0-2";
+
     fn node(name: &str, phys: &str, ids: (u16, u16), keyboard: bool, mouse: bool) -> Node {
         Node {
             name: name.to_owned(),
             phys: phys.to_owned(),
-            bus: 0x03,
+            uniq: String::new(),
+            bus: BUS_USB,
             vendor: ids.0,
             product: ids.1,
             keyboard,
@@ -295,43 +454,81 @@ mod tests {
         }
     }
 
-    fn added_info(event: Option<DeviceEvent>) -> DeviceInfo {
-        match event {
-            Some(DeviceEvent::Added { info, .. }) => info,
-            other => panic!("expected Added, got {other:?}"),
-        }
+    fn infos(events: &[DeviceEvent]) -> Vec<DeviceInfo> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                DeviceEvent::Added { info, .. } => Some(info.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn removed(events: &[DeviceEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                DeviceEvent::Removed(id) => Some(id.0.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn add(r: &mut Registry, path: &str, n: &Node) -> Vec<DeviceEvent> {
+        r.add_all([(Path::new(path), n)])
     }
 
     #[test]
-    fn virtual_nodes_are_recognised() {
+    fn virtual_nodes_are_not_listed() {
         let xremap = node("xremap", "", (0x1234, 0x5678), true, true);
         assert!(xremap.is_virtual(), "uinput devices have no phys");
         let mut ydotool = node("ydotoold virtual device", "x", (0x2333, 0x6666), true, true);
         ydotool.bus = BUS_VIRTUAL;
         assert!(ydotool.is_virtual());
-        let real = node(
-            "USB Keyboard",
-            "usb-0000:00:14.0-7.1/input0",
-            (1, 2),
-            true,
-            false,
-        );
-        assert!(!real.is_virtual());
+        assert!(!node("USB Keyboard", "usb-1/input0", (1, 2), true, false).is_virtual());
 
         let mut r = Registry::default();
-        assert_eq!(
-            r.add(Path::new("/dev/input/event29"), &xremap),
-            (None, None)
-        );
+        assert_eq!(add(&mut r, "/e29", &xremap), Vec::new());
+        assert_eq!(r.source(Path::new("/e29"), false), None);
         assert_eq!(r.snapshot(), Vec::new(), "virtual devices are not listed");
     }
 
     #[test]
-    fn interfaces_group_into_one_physical_device() {
+    fn ids_name_the_bus_ids_and_place() {
+        let usb = node(
+            "K",
+            &format!("{EVISION}/input1"),
+            (0x320F, 0x505B),
+            true,
+            false,
+        );
+        assert_eq!(usb.group_key(), "usb:320f:505b@usb-0000:00:14.0-2");
+        let mut ps2 = node("AT keyboard", "isa0060/serio0/input0", (1, 1), true, false);
+        ps2.bus = BUS_I8042;
+        assert_eq!(ps2.group_key(), "i8042:0001:0001@isa0060/serio0");
+        let mut bt = node(
+            "BT Mouse",
+            "aa:bb:cc:dd:ee:ff",
+            (0x046D, 0xB023),
+            false,
+            true,
+        );
+        bt.bus = BUS_BLUETOOTH;
+        bt.uniq = "11:22:33:44:55:66".to_owned();
+        assert_eq!(
+            bt.group_key(),
+            "bluetooth:046d:b023@11:22:33:44:55:66",
+            "Bluetooth phys names the adapter, uniq the device"
+        );
+        let mut no_ids = node("Thing", "platform-x/input3", (0, 0), true, false);
+        no_ids.bus = 0x19;
+        assert_eq!(no_ids.group_key(), "bus19@platform-x");
+    }
+
+    #[test]
+    fn interfaces_group_into_one_device_in_its_final_state() {
         let mut r = Registry::default();
-        let ids = (0x046D, 0xC084);
-        let phys = "usb-0000:00:14.0-1.4.5/input";
-        let mouse = node("Logitech G203 Prodigy Gaming Mouse", phys, ids, false, true);
+        let (ids, phys) = ((0x046D, 0xC084), "usb-0000:00:14.0-1.4.5");
         let keys = node(
             "Logitech G203 Prodigy Gaming Mouse Keyboard",
             phys,
@@ -339,76 +536,151 @@ mod tests {
             true,
             false,
         );
-        // The keyboard interface first: the shorter mouse name must still win.
-        let (id, first) = r.add(Path::new("/dev/input/event9"), &keys);
-        assert_eq!(id, Some(DeviceId("usb:046d:c084".into())));
+        let mouse = node("Logitech G203 Prodigy Gaming Mouse", phys, ids, false, true);
+        let events = r.add_all([(Path::new("/e9"), &keys), (Path::new("/e8"), &mouse)]);
+        let infos = infos(&events);
         assert_eq!(
-            added_info(first).kind,
-            DeviceKind::Mouse,
-            "the name says mouse even before the mouse interface"
+            infos.len(),
+            1,
+            "one event per device, already complete: {events:?}"
         );
-        let info = added_info(r.add(Path::new("/dev/input/event8"), &mouse).1);
-        assert_eq!(info.kind, DeviceKind::Mouse);
-        assert_eq!(info.name, "Logitech G203 Prodigy Gaming Mouse");
+        assert_eq!(infos[0].kind, DeviceKind::Mouse);
+        assert_eq!(infos[0].name, "Logitech G203 Prodigy Gaming Mouse");
         assert_eq!(
-            (info.vendor_id, info.product_id),
+            (infos[0].vendor_id, infos[0].product_id),
             (Some(0x046D), Some(0xC084))
         );
-        assert_eq!(info.backend, "evdev");
-        assert_eq!(r.snapshot().len(), 1);
+        let id = DeviceId(format!("usb:046d:c084@{phys}"));
+        assert_eq!(
+            r.source(Path::new("/e9"), false),
+            Some(id.clone()),
+            "macro keys"
+        );
+        assert_eq!(r.source(Path::new("/e8"), true), Some(id));
     }
 
     #[test]
-    fn keyboard_with_a_mouse_interface_stays_a_keyboard() {
+    fn identical_devices_on_two_ports_stay_apart() {
+        let mut r = Registry::default();
+        let ids = (0x04D9, 0x1702);
+        add(
+            &mut r,
+            "/a",
+            &node("USB Keyboard", "usb-1/input0", ids, true, false),
+        );
+        add(
+            &mut r,
+            "/b",
+            &node("USB Keyboard", "usb-2/input0", ids, true, false),
+        );
+        assert_eq!(r.snapshot().len(), 2);
+        assert_eq!(removed(&r.remove(Path::new("/a"))), ["usb:04d9:1702@usb-1"]);
+        assert_eq!(r.snapshot().len(), 1, "the other one stays");
+    }
+
+    #[test]
+    fn keyboard_with_a_mouse_interface_stays_one_keyboard() {
         let mut r = Registry::default();
         let ids = (0x320F, 0x505B);
-        let p = "usb-0000:00:14.0-2/input1";
-        r.add(
-            Path::new("/e3"),
-            &node("Evision RGB Keyboard", p, ids, true, false),
+        add(
+            &mut r,
+            "/e3",
+            &node("Evision RGB Keyboard", EVISION, ids, true, false),
         );
-        let info = added_info(
-            r.add(
-                Path::new("/e6"),
-                &node("Evision RGB Keyboard Mouse", p, ids, false, true),
-            )
-            .1,
+        let events = add(
+            &mut r,
+            "/e6",
+            &node("Evision RGB Keyboard Mouse", EVISION, ids, false, true),
         );
-        assert_eq!(info.kind, DeviceKind::Keyboard);
-        assert_eq!(info.name, "Evision RGB Keyboard");
-        assert_eq!(info.id.0, "usb:320f:505b");
+        let infos = infos(&events);
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].kind, DeviceKind::Keyboard);
+        assert_eq!(infos[0].name, "Evision RGB Keyboard");
+    }
+
+    #[test]
+    fn a_combined_receiver_is_a_keyboard_and_a_mouse() {
+        let mut r = Registry::default();
+        let (ids, phys) = ((0x046D, 0xC52B), "usb-3");
+        add(
+            &mut r,
+            "/k",
+            &node("Logitech USB Receiver", phys, ids, true, false),
+        );
+        let events = add(
+            &mut r,
+            "/m",
+            &node("Logitech USB Receiver", phys, ids, false, true),
+        );
+        let kinds: Vec<(String, DeviceKind)> = infos(&events)
+            .into_iter()
+            .map(|i| (i.name, i.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (
+                    "Logitech USB Receiver (keyboard)".to_owned(),
+                    DeviceKind::Keyboard
+                ),
+                (
+                    "Logitech USB Receiver (mouse)".to_owned(),
+                    DeviceKind::Mouse
+                ),
+            ]
+        );
+        let base = format!("usb:046d:c52b@{phys}");
+        assert_eq!(
+            r.source(Path::new("/k"), false),
+            Some(DeviceId(base.clone()))
+        );
+        assert_eq!(
+            r.source(Path::new("/m"), true),
+            Some(DeviceId(format!("{base}#mouse")))
+        );
+        // Losing the mouse half leaves one keyboard and removes the mouse entry.
+        let events = r.remove(Path::new("/m"));
+        assert_eq!(removed(&events), [format!("{base}#mouse")]);
+        assert_eq!(infos(&events)[0].kind, DeviceKind::Keyboard);
     }
 
     #[test]
     fn removal_waits_for_the_last_node() {
         let mut r = Registry::default();
-        let ids = (0x1038, 0x184C);
-        let p = "usb-0000:00:14.0-11/input0";
-        r.add(
-            Path::new("/e14"),
-            &node("SteelSeries Rival 3", p, ids, false, true),
+        let (ids, p) = ((0x1038, 0x184C), "usb-0000:00:14.0-11");
+        add(
+            &mut r,
+            "/e14",
+            &node("SteelSeries SteelSeries Rival 3", p, ids, false, true),
         );
-        r.add(
-            Path::new("/e15"),
-            &node("SteelSeries Rival 3 Keyboard", p, ids, true, false),
+        add(
+            &mut r,
+            "/e15",
+            &node(
+                "SteelSeries SteelSeries Rival 3 Keyboard",
+                p,
+                ids,
+                true,
+                false,
+            ),
         );
+        assert_eq!(removed(&r.remove(Path::new("/e15"))), Vec::<String>::new());
         assert_eq!(
-            r.remove(Path::new("/e15")),
-            None,
-            "the mouse node is still there"
+            removed(&r.remove(Path::new("/e14"))),
+            [format!("usb:1038:184c@{p}")]
         );
-        assert_eq!(
-            r.remove(Path::new("/e14")),
-            Some(DeviceEvent::Removed(DeviceId("usb:1038:184c".into())))
-        );
-        assert_eq!(r.remove(Path::new("/e14")), None, "already gone");
+        assert_eq!(r.remove(Path::new("/e14")), Vec::new(), "already gone");
         assert_eq!(r.snapshot(), Vec::new());
     }
 
     #[test]
-    fn devices_without_usb_ids_are_keyed_by_port() {
-        let n = node("AT keyboard", "isa0060/serio0/input0", (0, 0), true, false);
-        assert_eq!(n.group_key(), "evdev:isa0060/serio0");
+    fn repeated_vendor_names_are_tidied() {
+        assert_eq!(
+            tidy_name("SteelSeries SteelSeries Rival 3"),
+            "SteelSeries Rival 3"
+        );
+        assert_eq!(tidy_name("  USB   Keyboard "), "USB Keyboard");
+        assert_eq!(tidy_name("Logitech G203"), "Logitech G203");
     }
 
     #[test]

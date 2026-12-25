@@ -828,9 +828,13 @@ impl App {
         let settings = {
             let mut inner = self.lock();
             let list = &mut inner.settings.hidden_devices;
-            list.retain(|h| h != id);
             if hidden {
+                list.retain(|h| h != id);
                 list.push(id.to_owned());
+            } else {
+                // Also drops an entry by USB ids alone (Windows or older versions), which may
+                // have hidden this device; it un-hides others with the same ids too.
+                list.retain(|h| !crate::devices::hidden_matches(h, id));
             }
             inner.settings = std::mem::take(&mut inner.settings).sanitized();
             let s = inner.settings.clone();

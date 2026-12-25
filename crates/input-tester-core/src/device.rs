@@ -112,15 +112,23 @@ pub fn xbox_model(product_id: u16) -> Option<&'static str> {
 /// mouse interface nearly always say "keyboard" in their name).
 #[must_use]
 pub fn physical_kind(product: Option<&str>, has_mouse_interface: bool) -> DeviceKind {
-    let name = product.unwrap_or_default().to_ascii_lowercase();
-    if name.contains("mouse") || name.contains("rival") || name.contains("trackball") {
-        DeviceKind::Mouse
-    } else if name.contains("keyboard") || name.contains("kbd") {
-        DeviceKind::Keyboard
-    } else if has_mouse_interface {
+    kind_from_name(product).unwrap_or(if has_mouse_interface {
         DeviceKind::Mouse
     } else {
         DeviceKind::Keyboard
+    })
+}
+
+/// What a product name says the device is, if it says (`None` for "USB Receiver" and the like).
+#[must_use]
+pub fn kind_from_name(product: Option<&str>) -> Option<DeviceKind> {
+    let name = product.unwrap_or_default().to_ascii_lowercase();
+    if name.contains("mouse") || name.contains("rival") || name.contains("trackball") {
+        Some(DeviceKind::Mouse)
+    } else if name.contains("keyboard") || name.contains("kbd") {
+        Some(DeviceKind::Keyboard)
+    } else {
+        None
     }
 }
 
@@ -479,6 +487,12 @@ mod tests {
             "SteelSeries Rival: no product string"
         );
         assert_eq!(physical_kind(None, false), DeviceKind::Keyboard);
+        assert_eq!(kind_from_name(Some("Logitech USB Receiver")), None);
+        assert_eq!(
+            kind_from_name(Some("Evision RGB Keyboard Mouse")),
+            Some(DeviceKind::Mouse),
+            "the mouse word wins, as in physical_kind"
+        );
     }
 
     #[test]

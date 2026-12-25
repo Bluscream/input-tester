@@ -21,8 +21,6 @@ use futures_util::StreamExt;
 use inotify::{Inotify, WatchMask};
 use tokio::sync::watch;
 
-use input_tester_core::device::DeviceId;
-
 use crate::{Blocking, InputError, SHARED, devices::evdev as listed};
 
 pub(crate) const NAME: &str = "linux-evdev";
@@ -70,38 +68,46 @@ struct Ctx {
 impl Ctx {
     /// Starts a task for `dev` unless one already runs for `path`.
     fn spawn(&self, path: PathBuf, dev: Device) {
-        let kind = Kind::of(&dev);
-        if !kind.is_input() {
-            return;
-        }
-        if !self
-            .open
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(path.clone())
+        self.spawn_all(vec![(path, dev)]);
+    }
+
+    /// Starts tasks for input devices not open yet, reporting them to the device list together
+    /// (so a device with several nodes is announced once, complete).
+    fn spawn_all(&self, devices: Vec<(PathBuf, Device)>) {
+        let mut fresh = Vec::new();
         {
-            return;
-        }
-        let node = describe(&dev, kind);
-        let source = listed::node_added(&path, &node);
-        tracing::info!(
-            path = %path.display(),
-            name = %node.name,
-            keyboard = kind.keyboard,
-            mouse = kind.mouse,
-            device = source.as_ref().map_or("virtual", |id| id.0.as_str()),
-            "evdev device"
-        );
-        tokio::spawn(
-            DeviceTask {
-                path,
-                dev,
-                kind,
-                source,
-                ctx: self.clone(),
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            for (path, dev) in devices {
+                let kind = Kind::of(&dev);
+                if kind.is_input() && open.insert(path.clone()) {
+                    fresh.push((path, dev, kind));
+                }
             }
-            .run(),
-        );
+        }
+        let nodes: Vec<(PathBuf, listed::Node)> = fresh
+            .iter()
+            .map(|(path, dev, kind)| (path.clone(), describe(dev, *kind)))
+            .collect();
+        listed::nodes_added(&nodes);
+        for ((path, dev, kind), (_, node)) in fresh.into_iter().zip(&nodes) {
+            tracing::info!(
+                path = %path.display(),
+                name = %node.name,
+                keyboard = kind.keyboard,
+                mouse = kind.mouse,
+                virtual_device = node.is_virtual(),
+                "evdev device"
+            );
+            tokio::spawn(
+                DeviceTask {
+                    path,
+                    dev,
+                    kind,
+                    ctx: self.clone(),
+                }
+                .run(),
+            );
+        }
     }
 }
 
@@ -111,6 +117,7 @@ fn describe(dev: &Device, kind: Kind) -> listed::Node {
     listed::Node {
         name: dev.name().unwrap_or_default().to_owned(),
         phys: dev.physical_path().unwrap_or_default().to_owned(),
+        uniq: dev.unique_name().unwrap_or_default().to_owned(),
         bus: id.bus_type().0,
         vendor: id.vendor(),
         product: id.product(),
@@ -163,9 +170,7 @@ impl Hook {
             .name("input-evdev".into())
             .spawn(move || {
                 runtime.block_on(async move {
-                    for (path, dev) in devices {
-                        ctx.spawn(path, dev);
-                    }
+                    ctx.spawn_all(devices);
                     watch_hotplug(inotify, ctx).await;
                 });
                 // Dropping the runtime cancels the device tasks, closing (and ungrabbing) them.
@@ -250,8 +255,6 @@ struct DeviceTask {
     path: PathBuf,
     dev: Device,
     kind: Kind,
-    /// The listed device this node belongs to; `None` for virtual nodes.
-    source: Option<DeviceId>,
     ctx: Ctx,
 }
 
@@ -261,7 +264,6 @@ impl DeviceTask {
             path,
             dev,
             kind,
-            source,
             ctx,
         } = self;
         let mut stream = match dev.into_event_stream() {
@@ -294,6 +296,7 @@ impl DeviceTask {
                     if kind.keyboard && event.event_type() == EventType::KEY {
                         let key = input_tester_core::keys::from_evdev(event.code());
                         // value: 0 = release, 1 = press, 2 = auto-repeat.
+                        let source = listed::key_source(&path);
                         SHARED.on_key(key.map(|k| k.code), event.value() != 0, source.as_ref());
                     } else {
                         SHARED.check_failsafe();
@@ -302,7 +305,7 @@ impl DeviceTask {
                         && let Some(control) =
                             listed::mouse_event(event.event_type().0, event.code(), event.value())
                     {
-                        listed::node_input(source.as_ref(), control);
+                        listed::node_input(&path, control);
                     }
                     if SHARED.blocking() != before {
                         // Exit combo or failsafe: release the other devices too.

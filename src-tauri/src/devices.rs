@@ -31,7 +31,19 @@ pub struct DeviceView {
     hidden: bool,
 }
 
+/// Whether hidden-list `entry` hides device `id`. An entry without a place (`usb:046d:c084`,
+/// as Windows and older versions store) hides every device with those USB ids; one with a
+/// place (`usb:046d:c084@usb-0000:00:14.0-3`, Linux) hides just that device.
+pub fn hidden_matches(entry: &str, id: &str) -> bool {
+    entry == id
+        || (!entry.contains('@') && id.split_once('@').is_some_and(|(base, _)| base == entry))
+}
+
 impl Devices {
+    fn is_hidden(&self, id: &DeviceId) -> bool {
+        self.hidden.iter().any(|h| hidden_matches(&h.0, &id.0))
+    }
+
     pub fn new(hidden: &[String]) -> Self {
         let fallback = DeviceState::new(
             DeviceInfo {
@@ -96,6 +108,7 @@ impl Devices {
                 match self.map.get_mut(&info.id) {
                     Some(dev) if dev.info == info => false,
                     Some(dev) => {
+                        tracing::info!(id = %info.id.0, kind = ?info.kind, name = %info.name, "device updated");
                         dev.update(info, &buttons, &axes);
                         true
                     }
@@ -138,14 +151,11 @@ impl Devices {
     /// Devices shown in the list: real ones not hidden, else the fallback keyboard when no
     /// real keyboard is listed.
     fn visible(&self) -> impl Iterator<Item = &DeviceState> {
-        let real = self
-            .map
-            .values()
-            .filter(|d| !self.hidden.contains(&d.info.id));
+        let real = self.map.values().filter(|d| !self.is_hidden(&d.info.id));
         let has_keyboard = self
             .map
             .values()
-            .any(|d| d.info.kind == DeviceKind::Keyboard && !self.hidden.contains(&d.info.id));
+            .any(|d| d.info.kind == DeviceKind::Keyboard && !self.is_hidden(&d.info.id));
         let fallback = (!has_keyboard).then_some(&self.fallback);
         fallback.into_iter().chain(real)
     }
@@ -181,10 +191,13 @@ impl Devices {
 
     /// Whether a key from the listed device `source` counts for the device under test.
     ///
-    /// Keys of other listed devices are ignored, so pressing keys on a second keyboard does
-    /// not fill in the one being tested. An unknown source (not listed, e.g. hidden) counts,
-    /// as do keys while only the fallback keyboard is shown.
+    /// Keys of hidden devices never count, nor those of listed devices other than the selected
+    /// one, so pressing keys on a second keyboard does not fill in the one being tested. A
+    /// source that is not listed counts, as do keys while only the fallback keyboard is shown.
     pub fn key_counts_for_selected(&self, source: &DeviceId) -> bool {
+        if self.is_hidden(source) {
+            return false;
+        }
         let selected = &self.selected().info.id;
         selected == source || selected.0 == FALLBACK_KEYBOARD || !self.map.contains_key(source)
     }
@@ -226,7 +239,7 @@ impl Devices {
             out.extend(
                 self.map
                     .values()
-                    .filter(|d| self.hidden.contains(&d.info.id))
+                    .filter(|d| self.is_hidden(&d.info.id))
                     .map(|s| view(s, true)),
             );
         }
@@ -242,10 +255,7 @@ impl Devices {
 
     /// Number of devices currently hidden (and plugged in).
     pub fn hidden_count(&self) -> usize {
-        self.map
-            .keys()
-            .filter(|id| self.hidden.contains(*id))
-            .count()
+        self.map.keys().filter(|id| self.is_hidden(id)).count()
     }
 }
 
@@ -351,6 +361,35 @@ mod tests {
         assert!(d.select("usb:046d:c084"));
         assert!(d.apply(DeviceEvent::Unattributed(left_click())));
         assert_eq!(d.selected().progress().0, 1);
+    }
+
+    #[test]
+    fn hidden_entries_match_exactly_or_by_usb_ids() {
+        let linux = "usb:04d9:1702@usb-0000:00:14.0-7.1";
+        assert!(hidden_matches(linux, linux));
+        assert!(
+            hidden_matches("usb:04d9:1702", linux),
+            "Windows-style entries hide all"
+        );
+        assert!(hidden_matches("usb:04d9:1702", "usb:04d9:1702"));
+        assert!(
+            !hidden_matches("usb:04d9:1702@usb-1", linux),
+            "another port"
+        );
+        assert!(!hidden_matches("usb:04d9:17", linux), "no prefix matching");
+    }
+
+    #[test]
+    fn keys_of_hidden_devices_never_count() {
+        let hidden = "usb:04d9:1702";
+        let mut d = Devices::new(&[hidden.to_owned()]);
+        d.apply(kbd(hidden, 0x04D9, 0x1702, "USB Keyboard"));
+        assert_eq!(
+            d.selected().info.id.0,
+            FALLBACK_KEYBOARD,
+            "only the fallback is shown"
+        );
+        assert!(!d.key_counts_for_selected(&DeviceId(hidden.to_owned())));
     }
 
     #[test]
