@@ -24,7 +24,8 @@ type DeviceStatus =
   | { state: "disabled" }
   | { state: "connecting" }
   | { state: "connected"; name: string; leds: number }
-  | { state: "error"; message: string; unreachable: boolean };
+  | { state: "error"; message: string; unreachable: boolean }
+  | { state: "unsupported"; name: string; message: string };
 
 type DeviceKind = "keyboard" | "mouse" | "gamepad" | "wheel" | "joystick" | "other";
 
@@ -398,6 +399,8 @@ function renderCards(s: Snapshot): void {
 // ---- OpenRGB missing / not running ----
 
 interface SetupView {
+  /** Its SDK server answers now (it came up during the backoff): just wait for the retry. */
+  running: boolean;
   installed: boolean;
   plans: { manager: string; command: string; needsReboot: boolean }[];
   url: string | null;
@@ -466,6 +469,10 @@ function confirmInstall(p: SetupView["plans"][number], go: () => void): void {
 function showSetup(v: SetupView): void {
   const cancel = action("Cancel", hideSetup);
   const download = v.url ? [action("Download page", () => { call("openrgb_download"); })] : [];
+  if (v.running) {
+    hideSetup();
+    return;
+  }
   if (v.installed) {
     banner("OpenRGB is installed but not reachable. Start it with its SDK server?", [
       action("Start OpenRGB", () => busy("Starting OpenRGB…", invoke<null>("openrgb_start")), "", true),
@@ -491,8 +498,10 @@ function showSetup(v: SetupView): void {
 /** Offers to install or start OpenRGB when the connection fails. */
 function renderSetup(s: Snapshot): void {
   if (setupBusy) return;
-  if (s.device.state === "connected" || s.device.state === "disabled") {
-    if (s.device.state === "connected") hideSetup();
+  // A server that answered (even about a device it cannot drive) is installed and running.
+  const answered = s.device.state === "connected" || s.device.state === "unsupported";
+  if (answered || s.device.state === "disabled") {
+    if (answered) hideSetup();
     setupOffered = false;
     return;
   }
@@ -660,6 +669,7 @@ function statusText(s: Snapshot): string {
     d.state === "connected" ? `OpenRGB: ${d.name} (${d.leds} LEDs)`
     : d.state === "connecting" ? "OpenRGB: connecting…"
     : d.state === "error" ? `OpenRGB error: ${d.message}`
+    : d.state === "unsupported" ? `OpenRGB: ${d.message}`
     : "OpenRGB: off";
   const input = s.inputBackend === "webview"
     ? `Input: this window only${s.inputError ? ` (${s.inputError})` : ""}`

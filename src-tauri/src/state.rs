@@ -805,6 +805,15 @@ impl App {
         (host.as_str(), port).to_socket_addrs().ok()?.next()
     }
 
+    /// The lighting worker is talking to an `OpenRGB` server (even about a device it cannot
+    /// drive), so `OpenRGB` is installed and running.
+    pub fn openrgb_answered(&self) -> bool {
+        matches!(
+            self.lock().device,
+            DeviceStatus::Connected { .. } | DeviceStatus::Unsupported { .. }
+        )
+    }
+
     fn write_settings(&self, settings: &Settings) -> Result<()> {
         let json = serde_json::to_string_pretty(settings).context("serializing settings")?;
         if let Some(dir) = self.settings_path.parent() {

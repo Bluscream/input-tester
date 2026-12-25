@@ -140,8 +140,10 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 }
 
 #[tauri::command]
-pub async fn openrgb_setup() -> Result<openrgb_setup::SetupView, String> {
-    blocking(openrgb_setup::view).await
+pub async fn openrgb_setup(app: AppState<'_>) -> Result<openrgb_setup::SetupView, String> {
+    let addr = app.openrgb_addr();
+    let connected = app.openrgb_answered();
+    blocking(move || openrgb_setup::view(addr, connected)).await
 }
 
 /// Installs with option `index`, then starts `OpenRGB` and reconnects.

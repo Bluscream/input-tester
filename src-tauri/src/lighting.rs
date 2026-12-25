@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use input_tester_core::Rgb;
 use input_tester_core::device::usb_ids;
-use openrgb2::{Color, Controller, ControllerModeKind, DeviceType, OpenRgbClient};
+use openrgb2::{Color, ColorMode, Controller, DeviceType, ModeData, ModeFlag, OpenRgbClient};
 use serde::Serialize;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -62,6 +62,11 @@ pub enum DeviceStatus {
         /// offers to install or start it). Other errors are retried quietly.
         unreachable: bool,
     },
+    /// Connected, but the device cannot be driven live; not retried until the next Reload.
+    Unsupported {
+        name: String,
+        message: String,
+    },
 }
 
 /// The SDK server did not accept the connection.
@@ -75,6 +80,72 @@ impl std::fmt::Display for Unreachable {
 }
 
 impl std::error::Error for Unreachable {}
+
+/// The device has no mode the app can drive live; retrying cannot help.
+#[derive(Debug)]
+struct NoLiveMode {
+    device: String,
+    message: String,
+}
+
+impl std::fmt::Display for NoLiveMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NoLiveMode {}
+
+/// What the mode choice needs to know about one mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModeTraits<'a> {
+    name: &'a str,
+    per_led: bool,
+    /// Every change is written to the device's own memory.
+    auto_save: bool,
+}
+
+impl<'a> From<&'a ModeData> for ModeTraits<'a> {
+    fn from(m: &'a ModeData) -> Self {
+        Self {
+            name: m.name(),
+            per_led: m.color_mode() == ColorMode::PerLED,
+            auto_save: m.flags().contains(ModeFlag::AutomaticSave),
+        }
+    }
+}
+
+/// Picks the mode to drive the LEDs in: per-LED colours that are not saved to the device.
+///
+/// `openrgb2` only accepts a mode literally named "Direct"; devices name theirs differently
+/// (`EVision` keyboards: "Custom"), so the colour mode decides. A mode that saves every change
+/// (`AutomaticSave`) is refused: live frames would rewrite the device's memory many times a
+/// second. Returns the mode's index, or the reason none fits.
+fn live_mode(device: &str, modes: &[ModeTraits<'_>]) -> Result<usize, NoLiveMode> {
+    let usable = |m: &ModeTraits<'_>| m.per_led && !m.auto_save;
+    let direct = modes
+        .iter()
+        .position(|m| usable(m) && m.name.eq_ignore_ascii_case("direct"));
+    if let Some(index) = direct.or_else(|| modes.iter().position(usable)) {
+        return Ok(index);
+    }
+    let message = match modes.iter().find(|m| m.per_led) {
+        Some(saving) => format!(
+            "{device} has no live per-LED mode in this OpenRGB build: its per-LED mode \
+             \"{}\" saves every change to the device's memory. Per-key lighting is off; \
+             testing works without it.",
+            saving.name
+        ),
+        None => format!(
+            "{device} has no per-LED lighting mode in this OpenRGB build. Per-key lighting is \
+             off; testing works without it."
+        ),
+    };
+    Err(NoLiveMode {
+        device: device.to_owned(),
+        message,
+    })
+}
 
 /// Reports from the worker back to the app.
 pub enum Report {
@@ -184,6 +255,20 @@ async fn attempt(
     failures: usize,
 ) -> Option<Retry> {
     let e = handle(cmd, conn, stash, report).await.err()?;
+    if let Some(unsupported) = e.downcast_ref::<NoLiveMode>() {
+        // Nothing was changed on the device; let it go and wait for the next Reload.
+        *conn = None;
+        *stash = None;
+        tracing::info!("openrgb: {unsupported}");
+        report(Report::Device {
+            led_names: Vec::new(),
+        });
+        report(Report::Status(DeviceStatus::Unsupported {
+            name: unsupported.device.clone(),
+            message: unsupported.message.clone(),
+        }));
+        return None;
+    }
     // After any protocol error the stream may be out of sync: never reuse it. Keep the
     // original lighting, so the reconnect does not save the app's own colours as "original".
     if let Some(saved) = conn.take().and_then(|c| c.saved) {
@@ -217,8 +302,8 @@ async fn handle(
             report(Report::Status(DeviceStatus::Connecting));
             let (mut c, names) = connect(&host, port, device.as_deref()).await?;
             report(Report::Names(names));
-            report_device(&c, report);
             take_over(&mut c).await?;
+            report_device(&c, report);
             // Reconnecting after an error: the real original state is the stashed one.
             if let Some(original) = stash.take() {
                 c.saved = Some(original);
@@ -265,12 +350,25 @@ async fn take_over(c: &mut Connection) -> Result<()> {
     if c.controller.modes().is_empty() {
         bail!("{} reports no lighting modes.", c.controller.name());
     }
+    let traits: Vec<ModeTraits<'_>> = c.controller.modes().iter().map(ModeTraits::from).collect();
+    let index = live_mode(c.controller.name(), &traits)?;
     let mode = c.controller.active_mode().name().to_owned();
     let colors = c.controller.colors().to_vec();
-    c.controller
-        .set_controllable_mode()
+    let live = c
+        .controller
+        .mode_iter()
+        .nth(index)
+        .ok_or_else(|| anyhow!("mode {index} vanished"))?;
+    let mut builder = live.builder();
+    // Full brightness where the mode has a brightness setting (as openrgb2's own switch does).
+    if let Err(e) = builder.set_max_brightness() {
+        tracing::debug!("mode {:?} has no brightness setting: {e}", live.name());
+    }
+    tracing::debug!(mode = live.name(), "switching to the live per-LED mode");
+    builder
+        .execute(&c.controller)
         .await
-        .context("switching to direct mode")?;
+        .context("switching to the live per-LED mode")?;
     // Only now may Apply write colours: everything it changes can be put back.
     tracing::info!(%mode, "saved lighting state; app drives the lighting now");
     c.saved = Some(Saved { colors, mode });
@@ -339,17 +437,21 @@ async fn end(conn: Option<&mut Connection>, restore: bool, report: &impl Fn(Repo
     if restore {
         // Mode first: some controllers reload stored colours on a mode change. Looked up by
         // name, since the controller data was re-read and indices could drift.
-        let mut direct = false;
+        let per_led = c
+            .controller
+            .modes()
+            .iter()
+            .find(|m| m.name() == saved.mode)
+            .is_some_and(|m| m.color_mode() == ColorMode::PerLED);
         if let Some(m) = c.controller.mode_iter().find(|m| m.name() == saved.mode) {
-            direct = m.kind() == ControllerModeKind::Direct;
             m.builder()
                 .execute(&c.controller)
                 .await
                 .context("restoring mode")?;
         }
-        // Per-LED colours only mean something in direct mode; writing them in an effect mode
-        // can force some devices back to static colour.
-        if direct {
+        // Per-LED colours only mean something in a per-LED mode; writing them in an effect
+        // mode can force some devices back to static colour.
+        if per_led {
             c.controller
                 .set_leds(saved.colors)
                 .await
@@ -379,4 +481,55 @@ fn report_device(c: &Connection, report: &impl Fn(Report)) {
         .map(|l| l.name().to_owned())
         .collect();
     report(Report::Device { led_names });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mode(name: &str, per_led: bool, auto_save: bool) -> ModeTraits<'_> {
+        ModeTraits {
+            name,
+            per_led,
+            auto_save,
+        }
+    }
+
+    #[test]
+    fn direct_wins_over_other_per_led_modes() {
+        let modes = [
+            mode("Static", true, false),
+            mode("Direct", true, false),
+            mode("Breathing", true, false),
+        ];
+        assert_eq!(live_mode("Mouse", &modes).ok(), Some(1));
+    }
+
+    #[test]
+    fn a_differently_named_per_led_mode_is_used() {
+        let modes = [
+            mode("Spectrum Cycle", false, false),
+            mode("Custom", true, false),
+        ];
+        assert_eq!(live_mode("Keyboard", &modes).ok(), Some(1));
+    }
+
+    #[test]
+    fn modes_that_save_every_change_are_refused() {
+        // The EVision 320F:505B in stock OpenRGB: per-LED only through a self-saving mode.
+        let modes = [mode("Custom", true, true), mode("Static", false, true)];
+        let err = live_mode("EVision Keyboard 320F:505B", &modes).err();
+        let message = err.map_or_default(|e| e.message);
+        assert!(message.contains("no live per-LED mode"), "{message}");
+        assert!(message.contains("\"Custom\""), "{message}");
+    }
+
+    #[test]
+    fn no_per_led_mode_at_all() {
+        let modes = [mode("Rainbow", false, false)];
+        let message = live_mode("Strip", &modes)
+            .err()
+            .map_or_default(|e| e.message);
+        assert!(message.contains("no per-LED lighting mode"), "{message}");
+    }
 }
