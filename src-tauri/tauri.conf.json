@@ -45,6 +45,7 @@
     "linux": {
       "deb": {
         "depends": [
+          "libc6 (>= 2.39)",
           "libsoup-3.0-0",
           "libjavascriptcoregtk-4.1-0",
           "libudev1",
@@ -53,7 +54,8 @@
           "libcairo2",
           "libglib2.0-0",
           "libgstreamer1.0-0"
-        ]
+        ],
+        "section": "utils"
       }
     }
   }

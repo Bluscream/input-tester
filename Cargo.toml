@@ -6,7 +6,7 @@ members = ["crates/input-tester-core", "crates/input-tester-capture", "src-tauri
 version = "0.1.5"
 edition = "2024"
 license = "MIT"
-authors = ["Bluscream"]
+authors = ["Bluscream <3318223+Bluscream@users.noreply.github.com>"]
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
