@@ -182,13 +182,40 @@ struct Connection {
     controller: Controller,
     saved: Option<Saved>,
     /// Host, port and device name it was made with, to reconnect for a restore.
-    target: (String, u16, Option<String>),
+    target: Target,
 }
 
 /// Lighting state from before the test.
+#[derive(Debug, Clone, PartialEq)]
 struct Saved {
     colors: Vec<Color>,
     mode: String,
+}
+
+/// Host, port and device name of a connection.
+type Target = (String, u16, Option<String>);
+
+/// A device's own lighting that is not restored yet, kept while there is no connection to
+/// restore it through (after an error, during the reconnect backoff).
+#[derive(Debug, Clone, PartialEq)]
+struct Stash {
+    target: Target,
+    saved: Saved,
+}
+
+/// How long one restore over a fresh connection may take (quit waits a few seconds in all).
+const STASH_RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The original lighting of `target` after a take-over that read `taken` from the device:
+/// an unrestored stash of the same target wins, since after a failed restore the device shows
+/// the app's own colours. A stash of another target is left alone (it is restored separately).
+fn original(stash: &mut Option<Stash>, target: &Target, taken: Saved) -> Saved {
+    if stash.as_ref().is_some_and(|s| &s.target == target)
+        && let Some(s) = stash.take()
+    {
+        return s.saved;
+    }
+    taken
 }
 
 /// When to reconnect after an error, and how many retries have failed in a row.
@@ -202,10 +229,10 @@ pub fn spawn(report: impl Fn(Report) + Send + Sync + 'static) -> mpsc::Unbounded
     tauri::async_runtime::spawn(async move {
         let mut conn: Option<Connection> = None;
         // The last Connect, kept while lighting is wanted (cleared by Disconnect/End).
-        let mut target: Option<(String, u16, Option<String>)> = None;
+        let mut target: Option<Target> = None;
         let mut retry: Option<Retry> = None;
-        // The keyboard's own lighting from the first take-over, kept across reconnects.
-        let mut stash: Option<Saved> = None;
+        // A device's own lighting not restored yet, kept across reconnects (see `Stash`).
+        let mut stash: Option<Stash> = None;
         loop {
             let mut cmd = if let Some(r) = retry.as_ref() {
                 tokio::select! {
@@ -232,23 +259,15 @@ pub fn spawn(report: impl Fn(Report) + Send + Sync + 'static) -> mpsc::Unbounded
                 }
             }
             match &cmd {
+                // The stash is settled by `handle`: restored on Disconnect/End and before a
+                // Connect to another device, or used as the original for the same device.
                 Command::Connect { host, port, device } => {
-                    let next = (host.clone(), *port, device.clone());
-                    // Same keyboard (e.g. Reload after a dropped connection): keep its
-                    // original lighting. Another target starts over.
-                    if target.as_ref() != Some(&next) {
-                        stash = None;
-                    }
-                    target = Some(next);
+                    target = Some((host.clone(), *port, device.clone()));
                     retry = None;
                 }
                 Command::Disconnect | Command::End { .. } => {
                     target = None;
                     retry = None;
-                    // Nothing to restore through anymore once the connection is gone.
-                    if conn.is_none() {
-                        stash = None;
-                    }
                 }
                 // While waiting to reconnect there is nothing to apply to.
                 Command::Apply(_) if retry.is_some() => continue,
@@ -270,15 +289,15 @@ pub fn spawn(report: impl Fn(Report) + Send + Sync + 'static) -> mpsc::Unbounded
 async fn attempt(
     cmd: Command,
     conn: &mut Option<Connection>,
-    stash: &mut Option<Saved>,
+    stash: &mut Option<Stash>,
     report: &impl Fn(Report),
     failures: usize,
 ) -> Option<Retry> {
     let e = handle(cmd, conn, stash, report).await.err()?;
     if let Some(unsupported) = e.downcast_ref::<NoLiveMode>() {
-        // Nothing was changed on the device; let it go and wait for the next Reload.
+        // Nothing was changed on the device; let it go and wait for the next Reload. A stash
+        // (from an earlier take-over) stays, to be restored on quit.
         *conn = None;
-        *stash = None;
         tracing::info!("openrgb: {unsupported}");
         report(Report::Device {
             led_names: Vec::new(),
@@ -291,8 +310,13 @@ async fn attempt(
     }
     // After any protocol error the stream may be out of sync: never reuse it. Keep the
     // original lighting, so the reconnect does not save the app's own colours as "original".
-    if let Some(saved) = conn.take().and_then(|c| c.saved) {
-        *stash = Some(saved);
+    if let Some(c) = conn.take()
+        && let Some(saved) = c.saved
+    {
+        *stash = Some(Stash {
+            target: c.target,
+            saved,
+        });
     }
     let delay = BACKOFF[failures.min(BACKOFF.len() - 1)];
     tracing::warn!("openrgb: {e:#}; retrying in {}s", delay.as_secs());
@@ -309,31 +333,41 @@ async fn attempt(
 async fn handle(
     cmd: Command,
     conn: &mut Option<Connection>,
-    stash: &mut Option<Saved>,
+    stash: &mut Option<Stash>,
     report: &impl Fn(Report),
 ) -> Result<()> {
     match cmd {
         Command::Connect { host, port, device } => {
-            // Give the previous device its own lighting back before letting go of it.
-            if let Err(e) = end_with_retry(conn, true, report).await {
+            let target: Target = (host, port, device);
+            // Give the previous device its own lighting back before letting go of it; what
+            // cannot be restored now is stashed.
+            if let Err(e) = end_with_retry(conn, true, stash, report).await {
                 tracing::warn!("restoring lighting before reconnect failed: {e:#}");
             }
             *conn = None;
+            // Another device's unrestored lighting: one bounded try before moving on.
+            if stash.as_ref().is_some_and(|s| s.target != target)
+                && let Err(e) = restore_stash(stash, report).await
+            {
+                tracing::warn!("restoring the previous device's lighting failed: {e:#}");
+                *stash = None;
+            }
             report(Report::Status(DeviceStatus::Connecting));
-            let (mut c, names) = connect(&host, port, device.as_deref()).await?;
+            let (host, port, device) = &target;
+            let (mut c, names) = connect(host, *port, device.as_deref()).await?;
             report(Report::Names(names));
             take_over(&mut c).await?;
             report_device(&c, report);
-            // Reconnecting after an error: the real original state is the stashed one.
-            if let Some(original) = stash.take() {
-                c.saved = Some(original);
-            }
+            c.saved = c.saved.take().map(|taken| original(stash, &target, taken));
             report_connected(&c, report);
             *conn = Some(c);
         }
         Command::Disconnect => {
-            let result = end_with_retry(conn, true, report).await;
+            let mut result = end_with_retry(conn, true, stash, report).await;
             *conn = None;
+            if result.is_ok() {
+                result = restore_stash(stash, report).await;
+            }
             report(Report::Status(DeviceStatus::Disabled));
             result?;
         }
@@ -347,7 +381,11 @@ async fn handle(
             }
         }
         Command::End { restore, done } => {
-            let result = end_with_retry(conn, restore, report).await;
+            let mut result = end_with_retry(conn, restore, stash, report).await;
+            // Quitting during the reconnect backoff: the stash is all that is left.
+            if restore && result.is_ok() {
+                result = restore_stash(stash, report).await;
+            }
             if let Some(done) = done {
                 // The waiter may have given up (exit timeout); nothing to do then.
                 let _ = done.send(());
@@ -463,6 +501,7 @@ async fn connect(
 async fn end_with_retry(
     conn: &mut Option<Connection>,
     restore: bool,
+    stash: &mut Option<Stash>,
     report: &impl Fn(Report),
 ) -> Result<()> {
     let Err(first) = end(conn.as_mut(), restore, report).await else {
@@ -473,20 +512,58 @@ async fn end_with_retry(
     }
     let Some(Connection {
         saved: Some(saved),
-        target: (host, port, device),
+        target,
         ..
     }) = conn.take()
     else {
         return Err(first);
     };
     tracing::warn!("restoring lighting failed: {first:#}; retrying over a new connection");
-    let (mut fresh, _) = connect(&host, port, device.as_deref())
+    *stash = Some(Stash { target, saved });
+    restore_stash(stash, report)
         .await
-        .with_context(|| format!("{first:#}; reconnecting to restore the lighting"))?;
+        .with_context(|| format!("{first:#}; then restoring over a new connection"))
+}
+
+/// Restores a stashed lighting over a fresh connection, within [`STASH_RESTORE_TIMEOUT`].
+/// On failure the stash is kept.
+async fn restore_stash(stash: &mut Option<Stash>, report: &impl Fn(Report)) -> Result<()> {
+    let Some(Stash { target, saved }) = stash.take() else {
+        return Ok(());
+    };
+    let (host, port, device) = &target;
+    let connected = tokio::time::timeout(
+        STASH_RESTORE_TIMEOUT,
+        connect(host, *port, device.as_deref()),
+    )
+    .await;
+    let mut fresh = match connected {
+        Ok(Ok((fresh, _))) => fresh,
+        Ok(Err(e)) => {
+            *stash = Some(Stash { target, saved });
+            return Err(e.context("reconnecting to restore the lighting"));
+        }
+        Err(_) => {
+            *stash = Some(Stash { target, saved });
+            bail!("reconnecting to restore the lighting timed out");
+        }
+    };
     fresh.saved = Some(saved);
-    let result = end(Some(&mut fresh), true, report).await;
-    *conn = Some(fresh);
-    result.context("restoring the lighting after reconnecting")
+    let restored =
+        tokio::time::timeout(STASH_RESTORE_TIMEOUT, end(Some(&mut fresh), true, report)).await;
+    let result = match restored {
+        Ok(r) => r.context("restoring the lighting over a new connection"),
+        Err(_) => Err(anyhow!(
+            "restoring the lighting over a new connection timed out"
+        )),
+    };
+    // `end` keeps the saved state until it succeeded.
+    if let Some(saved) = fresh.saved.take() {
+        *stash = Some(Stash { target, saved });
+    } else {
+        tracing::info!("restored the stashed lighting");
+    }
+    result
 }
 
 /// Puts the remembered lighting back (if `restore`) and forgets it. On failure the remembered
@@ -564,6 +641,45 @@ mod tests {
             auto_save,
             animated: false,
         }
+    }
+
+    fn saved(mode: &str) -> Saved {
+        Saved {
+            colors: vec![Color::new(1, 2, 3)],
+            mode: mode.to_owned(),
+        }
+    }
+
+    fn target(device: &str) -> Target {
+        ("127.0.0.1".to_owned(), 6742, Some(device.to_owned()))
+    }
+
+    #[test]
+    fn an_unrestored_stash_of_the_same_device_is_the_original() {
+        let mut stash = Some(Stash {
+            target: target("kbd"),
+            saved: saved("Rainbow"),
+        });
+        // After a failed restore the device shows the app's own Direct colours.
+        let got = original(&mut stash, &target("kbd"), saved("Direct"));
+        assert_eq!(got, saved("Rainbow"));
+        assert_eq!(stash, None, "used up");
+    }
+
+    #[test]
+    fn a_stash_of_another_device_is_never_overwritten() {
+        let other = Some(Stash {
+            target: target("mouse"),
+            saved: saved("Breathing"),
+        });
+        let mut stash = other.clone();
+        let got = original(&mut stash, &target("kbd"), saved("Static"));
+        assert_eq!(got, saved("Static"), "the new device's own state");
+        assert_eq!(stash, other, "kept for its own restore");
+        assert_eq!(
+            original(&mut None, &target("kbd"), saved("Static")),
+            saved("Static")
+        );
     }
 
     fn effect(name: &str) -> ModeTraits<'_> {
