@@ -3,6 +3,8 @@
 // No console window in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod cli_message;
 mod commands;
 mod devices;
 mod hidraw;
@@ -179,10 +181,15 @@ fn main() -> anyhow::Result<()> {
         Cli::Run => {}
         Cli::Print(text) => {
             print!("{text}");
+            // No console on Windows (GUI subsystem): show it instead.
+            #[cfg(windows)]
+            cli_message::show(&text, false);
             return Ok(());
         }
         Cli::Fail(text) => {
             eprint!("{text}");
+            #[cfg(windows)]
+            cli_message::show(&text, true);
             std::process::exit(2);
         }
     }
