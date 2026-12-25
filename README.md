@@ -67,7 +67,9 @@ Grab the latest build from **[Releases](https://github.com/Bluscream/input-teste
   `input-tester_<version>_amd64.deb` is for Debian and Ubuntu; `input-tester-linux-x64` is the
   bare binary (needs WebKitGTK 4.1 installed). Your user needs read access to `/dev/input`:
   `sudo usermod -aG input $USER`, then log out and back in. Without it the app falls back to
-  reading keys from its own window only (no blocking, no device list).
+  reading keys from its own window only (no blocking, no device list). All three come from one
+  compile; the copies inside the AppImage and the .deb differ from the bare binary only by
+  Tauri's bundle-type marker (used by its updater, which this app does not use).
 
 For RGB feedback, run [OpenRGB](https://openrgb.org) with its SDK server enabled (default
 port 6742). If it is missing or stopped, the app offers to install or start it. On Linux it is
@@ -98,6 +100,15 @@ Set `RUST_LOG=debug` for more detail.
 > streaming hosts) are not listed. A remapper grabs the real keyboard and re-sends its keys
 > through its own virtual device, so with one running, input cannot be told apart by device
 > and counts toward the selected device, as on Windows.
+>
+> Linux device ids include where the device is plugged in (`usb:046d:c084@usb-0000:00:14.0-3`),
+> so two identical keyboards are listed separately; hiding one hides it on that port. Windows
+> ids are just the USB ids (`usb:046d:c084`); such an entry in the hidden list hides every
+> device with those ids on Linux too. A receiver that is both keyboard and mouse is listed
+> twice, as "(keyboard)" and "(mouse)".
+>
+> On Linux, SIGTERM, SIGINT and SIGHUP quit like closing the window: the keyboard's own
+> lighting is restored first.
 
 ## 🔧 Building
 
