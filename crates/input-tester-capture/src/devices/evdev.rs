@@ -11,9 +11,13 @@
 //! entries. Windows ids have no `@…` part; a hidden-list entry without one hides every device
 //! with those USB ids (see the app's device list), so lists carry over between platforms.
 //!
-//! A combined receiver (keyboard and mouse nodes, and a name that says neither) is listed as a
-//! keyboard and a mouse (`…#mouse`), so both can be tested; otherwise the name decides
-//! ([`physical_kind`]), and a mouse's macro-key interface stays part of the mouse.
+//! A combined receiver is listed as a keyboard and a mouse (`…#mouse`), so both can be tested.
+//! The USB descriptors decide: a receiver has a boot-keyboard interface with a whole typing
+//! block and a boot-mouse interface with a real pointer. A gaming mouse's macro keys sit on a
+//! non-boot interface (subclass 0), so such a mouse stays one entry even though that interface
+//! declares a full key set. A keyboard with a pointer function on a boot-mouse interface looks
+//! exactly like a receiver in its descriptors, so a product name that says "keyboard" or
+//! "mouse" vetoes the split. Every other device is one entry, its kind from [`physical_kind`].
 //!
 //! Virtual nodes (an empty `phys`, or bus `BUS_VIRTUAL`: uinput devices made by remappers like
 //! xremap or keyd, ydotool, or streaming hosts like Sunshine's libvirtualhid) are not listed:
@@ -54,6 +58,25 @@ const BTN_BACK: u16 = 0x116;
 /// Suffix of the mouse half of a combined receiver's id.
 const MOUSE_SUFFIX: &str = "#mouse";
 
+/// The USB HID boot protocol of the interface a node sits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Boot {
+    /// Not USB, or not a boot interface (subclass 0: macro keys, vendor functions).
+    None,
+    Keyboard,
+    Mouse,
+}
+
+impl Boot {
+    pub(crate) fn from_protocol(protocol: u8) -> Self {
+        match protocol {
+            1 => Self::Keyboard,
+            2 => Self::Mouse,
+            _ => Self::None,
+        }
+    }
+}
+
 /// What the backend knows about one event node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Node {
@@ -65,8 +88,44 @@ pub(crate) struct Node {
     pub bus: u16,
     pub vendor: u16,
     pub product: u16,
-    pub keyboard: bool,
-    pub mouse: bool,
+    /// Keys: `Full` is letters, digits, space and enter (a keyboard to type on).
+    pub keys: Capability,
+    /// Pointer: `Full` is relative X/Y and a left button (not a vestigial mouse function).
+    pub pointer: Capability,
+    pub boot: Boot,
+}
+
+/// How much of a keyboard or a pointer a node is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Capability {
+    No,
+    /// Enough to count (some keys, or movement or a left button).
+    Partial,
+    Full,
+}
+
+impl Capability {
+    pub(crate) fn of(some: bool, full: bool) -> Self {
+        match (some, full) {
+            (false, _) => Self::No,
+            (true, false) => Self::Partial,
+            (true, true) => Self::Full,
+        }
+    }
+
+    fn any(self) -> bool {
+        self != Self::No
+    }
+}
+
+/// What the device grouping keeps per node.
+#[derive(Debug, Clone, Copy)]
+struct NodeTraits {
+    mouse: bool,
+    /// A full keyboard on a boot-keyboard interface.
+    boot_keyboard: bool,
+    /// A full pointer on a boot-mouse interface.
+    boot_mouse: bool,
 }
 
 impl Node {
@@ -123,7 +182,7 @@ fn tidy_name(name: &str) -> String {
 #[derive(Debug)]
 struct Group {
     key: String,
-    nodes: HashMap<PathBuf, (bool, bool)>,
+    nodes: HashMap<PathBuf, NodeTraits>,
     /// The shortest node name: interfaces add suffixes ("… Keyboard", "… Mouse").
     name: Option<String>,
     vendor: u16,
@@ -138,13 +197,16 @@ struct Entry {
 }
 
 impl Group {
-    fn has(&self, pick: fn(&(bool, bool)) -> bool) -> bool {
+    fn has(&self, pick: fn(&NodeTraits) -> bool) -> bool {
         self.nodes.values().any(pick)
     }
 
-    /// Keyboard and mouse nodes under a name that says neither: a combined receiver.
+    /// A combined receiver: a real keyboard and a real pointer on boot interfaces, and a name
+    /// that does not say what it is (see the module docs).
     fn combined(&self) -> bool {
-        self.has(|n| n.0) && self.has(|n| n.1) && kind_from_name(self.name.as_deref()).is_none()
+        self.has(|n| n.boot_keyboard)
+            && self.has(|n| n.boot_mouse)
+            && kind_from_name(self.name.as_deref()).is_none()
     }
 
     fn mouse_id(&self) -> DeviceId {
@@ -169,7 +231,7 @@ impl Group {
         }
         vec![Entry {
             id: DeviceId(self.key.clone()),
-            kind: physical_kind(self.name.as_deref(), self.has(|n| n.1)),
+            kind: physical_kind(self.name.as_deref(), self.has(|n| n.mouse)),
             name: self.name.clone(),
         }]
     }
@@ -240,7 +302,7 @@ impl Registry {
 
     /// Records a node without reporting it; returns its group key (`None` if not listed).
     fn insert(&mut self, path: &Path, node: &Node) -> Option<String> {
-        if node.is_virtual() || !(node.keyboard || node.mouse) {
+        if node.is_virtual() || !(node.keys.any() || node.pointer.any()) {
             return None;
         }
         let key = node.group_key();
@@ -252,9 +314,12 @@ impl Registry {
             vendor: node.vendor,
             product: node.product,
         });
-        group
-            .nodes
-            .insert(path.to_owned(), (node.keyboard, node.mouse));
+        let traits = NodeTraits {
+            mouse: node.pointer.any(),
+            boot_keyboard: node.keys == Capability::Full && node.boot == Boot::Keyboard,
+            boot_mouse: node.pointer == Capability::Full && node.boot == Boot::Mouse,
+        };
+        group.nodes.insert(path.to_owned(), traits);
         let name = tidy_name(&node.name);
         if !name.is_empty() && group.name.as_ref().is_none_or(|n| name.len() < n.len()) {
             group.name = Some(name);
@@ -449,9 +514,16 @@ mod tests {
             bus: BUS_USB,
             vendor: ids.0,
             product: ids.1,
-            keyboard,
-            mouse,
+            keys: Capability::of(keyboard, keyboard),
+            pointer: Capability::of(mouse, mouse),
+            boot: Boot::None,
         }
+    }
+
+    /// A node on a USB interface with the given boot protocol.
+    fn on(boot: Boot, mut n: Node) -> Node {
+        n.boot = boot;
+        n
     }
 
     fn infos(events: &[DeviceEvent]) -> Vec<DeviceInfo> {
@@ -602,16 +674,17 @@ mod tests {
     fn a_combined_receiver_is_a_keyboard_and_a_mouse() {
         let mut r = Registry::default();
         let (ids, phys) = ((0x046D, 0xC52B), "usb-3");
-        add(
-            &mut r,
-            "/k",
-            &node("Logitech USB Receiver", phys, ids, true, false),
+        let name = "Logitech USB Receiver";
+        let keys = on(
+            Boot::Keyboard,
+            node(name, &format!("{phys}/input0"), ids, true, false),
         );
-        let events = add(
-            &mut r,
-            "/m",
-            &node("Logitech USB Receiver", phys, ids, false, true),
+        let mouse = on(
+            Boot::Mouse,
+            node(name, &format!("{phys}/input1"), ids, false, true),
         );
+        add(&mut r, "/k", &keys);
+        let events = add(&mut r, "/m", &mouse);
         let kinds: Vec<(String, DeviceKind)> = infos(&events)
             .into_iter()
             .map(|i| (i.name, i.kind))
@@ -641,6 +714,95 @@ mod tests {
         // Losing the mouse half leaves one keyboard and removes the mouse entry.
         let events = r.remove(Path::new("/m"));
         assert_eq!(removed(&events), [format!("{base}#mouse")]);
+        assert_eq!(infos(&events)[0].kind, DeviceKind::Keyboard);
+    }
+
+    #[test]
+    fn mice_with_macro_keys_stay_one_mouse() {
+        // Rival 3 and G203: boot-mouse interface 0, and a non-boot interface 1 whose keyboard
+        // node declares a full key set. Names are left neutral: the descriptors decide.
+        for (ids, phys) in [
+            ((0x1038, 0x184C), "usb-11"),
+            ((0x046D, 0xC084), "usb-1.4.5"),
+        ] {
+            let mut r = Registry::default();
+            let mouse = on(
+                Boot::Mouse,
+                node("Gamer 3", &format!("{phys}/input0"), ids, false, true),
+            );
+            let keys = on(
+                Boot::None,
+                node("Gamer 3 Kbd", &format!("{phys}/input1"), ids, true, false),
+            );
+            let events = r.add_all([(Path::new("/m"), &mouse), (Path::new("/k"), &keys)]);
+            let infos = infos(&events);
+            assert_eq!(infos.len(), 1, "{events:?}");
+            assert_eq!(infos[0].kind, DeviceKind::Mouse);
+        }
+    }
+
+    #[test]
+    fn a_keyboard_with_a_pointer_interface_stays_one_keyboard() {
+        // Evision 320F:505B: boot keyboard on interface 0; a boot-mouse interface 1 with extra
+        // keys and a real pointer. Same descriptors as a receiver; the name vetoes the split.
+        let mut r = Registry::default();
+        let (ids, p) = ((0x320F, 0x505B), "usb-0000:00:14.0-2");
+        let name = "Evision RGB Keyboard";
+        let events = r.add_all([
+            (
+                Path::new("/e3"),
+                &on(
+                    Boot::Keyboard,
+                    node(name, &format!("{p}/input0"), ids, true, false),
+                ),
+            ),
+            (
+                Path::new("/e4"),
+                &on(
+                    Boot::Mouse,
+                    node(name, &format!("{p}/input1"), ids, true, false),
+                ),
+            ),
+            (
+                Path::new("/e6"),
+                &on(
+                    Boot::Mouse,
+                    node(
+                        "Evision RGB Keyboard Mouse",
+                        &format!("{p}/input1"),
+                        ids,
+                        false,
+                        true,
+                    ),
+                ),
+            ),
+        ]);
+        let infos = infos(&events);
+        assert_eq!(infos.len(), 1, "{events:?}");
+        assert_eq!(infos[0].kind, DeviceKind::Keyboard);
+    }
+
+    #[test]
+    fn a_media_interface_does_not_split_a_keyboard() {
+        // A keyboard whose second interface has a few consumer keys and no pointer.
+        let mut r = Registry::default();
+        let (ids, p) = ((0x04D9, 0x1702), "usb-7.1");
+        let mut media = on(
+            Boot::None,
+            node("Board", &format!("{p}/input1"), ids, true, false),
+        );
+        media.keys = Capability::Partial;
+        let events = r.add_all([
+            (
+                Path::new("/a"),
+                &on(
+                    Boot::Keyboard,
+                    node("Board", &format!("{p}/input0"), ids, true, false),
+                ),
+            ),
+            (Path::new("/b"), &media),
+        ]);
+        assert_eq!(infos(&events).len(), 1);
         assert_eq!(infos(&events)[0].kind, DeviceKind::Keyboard);
     }
 

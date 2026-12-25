@@ -123,7 +123,7 @@ pub fn physical_kind(product: Option<&str>, has_mouse_interface: bool) -> Device
 #[must_use]
 pub fn kind_from_name(product: Option<&str>) -> Option<DeviceKind> {
     let name = product.unwrap_or_default().to_ascii_lowercase();
-    if name.contains("mouse") || name.contains("rival") || name.contains("trackball") {
+    if name.contains("mouse") || name.contains("trackball") {
         Some(DeviceKind::Mouse)
     } else if name.contains("keyboard") || name.contains("kbd") {
         Some(DeviceKind::Keyboard)

@@ -86,7 +86,7 @@ impl Ctx {
         }
         let nodes: Vec<(PathBuf, listed::Node)> = fresh
             .iter()
-            .map(|(path, dev, kind)| (path.clone(), describe(dev, *kind)))
+            .map(|(path, dev, kind)| (path.clone(), describe(path, dev, *kind)))
             .collect();
         listed::nodes_added(&nodes);
         for ((path, dev, kind), (_, node)) in fresh.into_iter().zip(&nodes) {
@@ -112,7 +112,52 @@ impl Ctx {
 }
 
 /// What the device list needs to know about a node.
-fn describe(dev: &Device, kind: Kind) -> listed::Node {
+/// Whether the node has a whole typing block: letters, digits, space and enter.
+fn full_keyboard(dev: &Device) -> bool {
+    let Some(keys) = dev.supported_keys() else {
+        return false;
+    };
+    let letters_digits = (2u16..=11).chain(16..=25).chain(30..=38).chain(44..=50);
+    letters_digits
+        .chain([KeyCode::KEY_SPACE.code(), KeyCode::KEY_ENTER.code()])
+        .all(|code| keys.contains(KeyCode::new(code)))
+}
+
+/// Whether the node is a real pointer: X and Y movement and a left button.
+fn full_mouse(dev: &Device) -> bool {
+    let rel = dev.supported_relative_axes();
+    let has_rel = |a: RelativeAxisCode| rel.is_some_and(|axes| axes.contains(a));
+    has_rel(RelativeAxisCode::REL_X)
+        && has_rel(RelativeAxisCode::REL_Y)
+        && dev
+            .supported_keys()
+            .is_some_and(|k| k.contains(KeyCode::BTN_LEFT))
+}
+
+/// The USB HID boot protocol of the interface a node sits on (1 = keyboard, 2 = mouse, 0 =
+/// neither), from sysfs: `/sys/class/input/eventN/device` is the input device, its `device`
+/// the HID device, and that one's parent the USB interface. `None` off USB.
+fn boot_protocol(path: &Path) -> Option<u8> {
+    let event = path.file_name()?;
+    let hid = std::fs::canonicalize(
+        Path::new("/sys/class/input")
+            .join(event)
+            .join("device/device"),
+    )
+    .ok()?;
+    let interface = hid.parent()?;
+    let read = |name: &str| -> Option<u8> {
+        let text = std::fs::read_to_string(interface.join(name)).ok()?;
+        u8::from_str_radix(text.trim(), 16).ok()
+    };
+    // Subclass 1 is "boot interface"; without it the protocol number means nothing.
+    match read("bInterfaceSubClass")? {
+        1 => read("bInterfaceProtocol"),
+        _ => Some(0),
+    }
+}
+
+fn describe(path: &Path, dev: &Device, kind: Kind) -> listed::Node {
     let id = dev.input_id();
     listed::Node {
         name: dev.name().unwrap_or_default().to_owned(),
@@ -121,8 +166,9 @@ fn describe(dev: &Device, kind: Kind) -> listed::Node {
         bus: id.bus_type().0,
         vendor: id.vendor(),
         product: id.product(),
-        keyboard: kind.keyboard,
-        mouse: kind.mouse,
+        keys: listed::Capability::of(kind.keyboard, full_keyboard(dev)),
+        pointer: listed::Capability::of(kind.mouse, full_mouse(dev)),
+        boot: boot_protocol(path).map_or(listed::Boot::None, listed::Boot::from_protocol),
     }
 }
 
