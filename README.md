@@ -161,13 +161,16 @@ Requirements: Rust (2024 edition), Node.js and the
 git clone https://github.com/Bluscream/input-tester
 cd input-tester
 npm install
-npx tauri build        # → target/release/input-tester(.exe)
+npx tauri build --no-bundle   # → target/release/input-tester(.exe)
 cargo test --workspace
 ```
 
 The Linux release assets (bare binary, AppImage, .deb and `SHA256SUMS`, all from one compile,
 with build paths remapped so the binaries carry no local paths) come from
-`scripts/build-linux-release.sh [out-dir]`.
+`scripts/build-linux-release.sh [out-dir]`. On Windows, `npx tauri bundle --bundles nsis`
+after the build makes the per-user setup (no admin rights; Start Menu shortcut, and an opt-in
+"Start with Windows" question that the uninstaller undoes). A plain `npx tauri build` bundles
+every configured target.
 
 <details>
 <summary>Project layout</summary>

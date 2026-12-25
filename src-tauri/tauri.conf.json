@@ -25,7 +25,8 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": ["nsis", "appimage", "deb"],
     "icon": [
       "icons/32x32.png",
       "icons/64x64.png",
@@ -42,6 +43,13 @@
     "copyright": "© Bluscream",
     "shortDescription": "Tests every keyboard, mouse, gamepad, wheel and joystick",
     "longDescription": "Tests every plugged-in input device (keyboards, mice, gamepads, wheels, joysticks), with per-key RGB feedback through OpenRGB. Reads input devices directly (evdev on Linux; the user needs access to /dev/input, usually the input group).",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "windows/installer-hooks.nsh"
+      }
+    },
     "linux": {
       "deb": {
         "depends": [
