@@ -1,6 +1,7 @@
 //! Windows backend: `WH_KEYBOARD_LL` and `WH_MOUSE_LL` hooks on a dedicated message-loop thread.
 //!
-//! The only module in the workspace allowed to use `unsafe`; every block states its invariant.
+//! One of the few FFI modules allowed to use `unsafe` (with `devices::raw_input`,
+//! `devices::xinput` and the app's `taskbar_icon`); every block states its invariant.
 #![allow(unsafe_code)] // FFI to user32/kernel32 is the whole purpose of this module.
 
 use std::{

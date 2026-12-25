@@ -31,6 +31,17 @@ impl Rgb {
         Self::new(scale(self.r), scale(self.g), scale(self.b))
     }
 
+    /// The same hue with its brightest channel at 255 (black stays black).
+    #[must_use]
+    pub fn full_brightness(self) -> Self {
+        let max = self.r.max(self.g).max(self.b);
+        if max == 0 {
+            return self;
+        }
+        let scale = |v: u8| u8::try_from(u16::from(v) * 255 / u16::from(max)).unwrap_or(u8::MAX);
+        Self::new(scale(self.r), scale(self.g), scale(self.b))
+    }
+
     /// Blends from `self` (`t` = 0) to `other` (`t` = 1); `t` is clamped.
     #[must_use]
     pub fn lerp(self, other: Self, t: f32) -> Self {

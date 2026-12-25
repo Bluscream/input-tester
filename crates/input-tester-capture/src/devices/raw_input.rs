@@ -520,7 +520,7 @@ fn on_input(raw: HRAWINPUT) {
     let mut data: RAWINPUT = unsafe { zeroed() };
     #[allow(clippy::cast_possible_truncation)] // small structs
     let mut size = size_of::<RAWINPUT>() as u32;
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation)] // a 24-byte header
     let header = size_of::<RAWINPUTHEADER>() as u32;
     // SAFETY: `data` is a writable RAWINPUT of `size` bytes; mouse and keyboard packets fit.
     let got = unsafe {

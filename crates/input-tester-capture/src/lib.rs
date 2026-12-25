@@ -204,6 +204,8 @@ impl Shared {
         Blocking {
             keyboard: armed && self.block_keyboard.load(Ordering::SeqCst),
             mouse: armed && self.block_mouse.load(Ordering::SeqCst),
+            // Windows-only: the evdev grab cannot pass keys to one window.
+            focus_passthrough: false,
         }
     }
 }

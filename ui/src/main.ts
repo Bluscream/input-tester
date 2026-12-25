@@ -24,7 +24,7 @@ type DeviceStatus =
   | { state: "disabled" }
   | { state: "connecting" }
   | { state: "connected"; name: string; leds: number }
-  | { state: "error"; message: string };
+  | { state: "error"; message: string; unreachable: boolean };
 
 type DeviceKind = "keyboard" | "mouse" | "gamepad" | "wheel" | "joystick" | "other";
 
@@ -74,6 +74,11 @@ interface TauriGlobal {
 
 const tauri = (window as unknown as { __TAURI__: TauriGlobal }).__TAURI__;
 const invoke = tauri.core.invoke;
+
+/** Fire-and-forget backend command; failures are logged with the command's name. */
+function call(cmd: string, args?: Record<string, unknown>): void {
+  invoke(cmd, args).catch((e: unknown) => { console.error(`${cmd} failed:`, e); });
+}
 
 function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -215,12 +220,12 @@ function deviceRow(id: string): DeviceRow {
   const row = { li, button, hide, icon: make("span", "dev-icon"), name: make("span", "dev-name"), prog: make("span", "dev-progress"), sub: make("span", "dev-sub") };
   button.append(row.icon, row.name, row.prog, row.sub);
   button.addEventListener("click", () => {
-    invoke("select_device", { id }).catch(console.error);
+    call("select_device", { id });
     const d = current?.devices.find((v) => v.info.id === id);
     if (d) cardFor(id, d.info.kind)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   });
   hide.addEventListener("click", () => {
-    invoke("set_device_hidden", { id, hidden: !li.classList.contains("is-hidden") }).catch(console.error);
+    call("set_device_hidden", { id, hidden: !li.classList.contains("is-hidden") });
   });
   li.append(button, hide);
   deviceRows.set(id, row);
@@ -285,7 +290,7 @@ function deviceCard(id: string): DeviceCard {
   };
   head.append(card.title, card.prog);
   // Clicking a card selects that device (where a Full Test starts).
-  root.addEventListener("click", () => { invoke("select_device", { id }).catch(console.error); });
+  root.addEventListener("click", () => { call("select_device", { id }); });
   root.append(head, card.visual, card.stats, make("h3", "", "Buttons"), card.buttons, card.axesTitle, card.axes);
   deviceCards.set(id, card);
   return card;
@@ -398,8 +403,10 @@ interface SetupView {
   url: string | null;
 }
 
-/** The error the banner was built for; a new error rebuilds it, Cancel hides it until then. */
-let setupFor: string | null = null;
+/** The banner was already offered for the current outage (shown, cancelled or acted on);
+ *  reset only once OpenRGB is connected or lighting is switched off, so backoff retries
+ *  (connecting → error → connecting …) do not bring it back every few seconds. */
+let setupOffered = false;
 let setupBusy = false;
 
 function banner(text: string, buttons: HTMLButtonElement[]): void {
@@ -427,19 +434,18 @@ function busy(text: string, step: Promise<string | null>): void {
   step
     .then((msg) => {
       setupBusy = false;
-      setupFor = "done";
       if (msg) banner(msg, [action("OK", hideSetup)]);
       else hideSetup();
     })
     .catch((e: unknown) => {
       setupBusy = false;
-      banner(`Failed: ${String(e)}`, [action("Back", () => { setupFor = null; if (current) renderSetup(current); }), action("Close", hideSetup)]);
+      banner(`Failed: ${String(e)}`, [action("Back", () => { setupOffered = false; if (current) renderSetup(current); }), action("Close", hideSetup)]);
     });
 }
 
 function showSetup(v: SetupView): void {
   const cancel = action("Cancel", hideSetup);
-  const download = v.url ? [action("Download page", () => { invoke("openrgb_download").catch(console.error); })] : [];
+  const download = v.url ? [action("Download page", () => { call("openrgb_download"); })] : [];
   if (v.installed) {
     banner("OpenRGB is installed but not reachable. Start it with its SDK server?", [
       action("Start OpenRGB", () => busy("Starting OpenRGB…", invoke<null>("openrgb_start")), "", true),
@@ -460,16 +466,15 @@ function showSetup(v: SetupView): void {
 /** Offers to install or start OpenRGB when the connection fails. */
 function renderSetup(s: Snapshot): void {
   if (setupBusy) return;
-  if (s.device.state !== "error") {
+  if (s.device.state === "connected" || s.device.state === "disabled") {
     if (s.device.state === "connected") hideSetup();
-    setupFor = null;
+    setupOffered = false;
     return;
   }
-  if (setupFor === s.device.message || setupFor === "done") return;
-  // Only a failed connection means OpenRGB may be missing or stopped; other errors (a
+  // Only "nothing answered" means OpenRGB may be missing or stopped; other errors (a
   // dropped connection mid-session) are retried automatically by the backend.
-  if (!s.device.message.includes("connecting to OpenRGB at")) return;
-  setupFor = s.device.message;
+  if (s.device.state !== "error" || !s.device.unreachable || setupOffered) return;
+  setupOffered = true;
   invoke<SetupView>("openrgb_setup").then(showSetup).catch(console.error);
 }
 
@@ -479,8 +484,8 @@ function renderSetup(s: Snapshot): void {
  *  and release swallows the click. */
 const gameText = make("span");
 const gameButtons = {
-  restart: action("New game", () => { invoke("restart_game").catch(console.error); }),
-  quit: action("Quit", () => { invoke("toggle_game").catch(console.error); }),
+  restart: action("New game", () => { call("restart_game"); }),
+  quit: action("Quit", () => { call("toggle_game"); }),
 };
 el("game-status").append(gameText, ...Object.values(gameButtons));
 
@@ -543,7 +548,7 @@ function renderGame(g: GameView | null): void {
 }
 
 el("app-title").addEventListener("click", () => {
-  if (current?.phase === "setup") invoke("toggle_game").catch(console.error);
+  if (current?.phase === "setup") call("toggle_game");
 });
 
 // ---- guided run ----
@@ -676,20 +681,20 @@ function onKey(ev: KeyboardEvent, down: boolean): void {
   // With the OS hook active, window events only matter during a test (as a safety net).
   if (current.inputBackend !== "webview" && current.phase !== "testing") return;
   if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement) return;
-  invoke("web_key", { code: ev.code, down }).catch(console.error);
+  call("web_key", { code: ev.code, down });
 }
 window.addEventListener("keydown", (ev) => onKey(ev, true));
 window.addEventListener("keyup", (ev) => onKey(ev, false));
 window.addEventListener("contextmenu", (ev) => { if (current?.phase === "testing") ev.preventDefault(); });
 
 for (const [id, cmd] of [["lock", "toggle_lock"], ["start", "start_test"], ["stop", "stop_test"], ["reset", "reset_test"], ["reconnect", "reload"], ["reset-all", "reset_all"], ["skip", "skip_device"]] as const) {
-  el(id).addEventListener("click", () => { invoke(cmd).catch(console.error); });
+  el(id).addEventListener("click", () => { call(cmd); });
 }
 
 // The keyboard card selects the keyboard (first keyboard in the list).
 el("kb-card").addEventListener("click", () => {
   const kb = current?.devices.find((d) => d.info.kind === "keyboard" && !d.hidden);
-  if (kb) invoke("select_device", { id: kb.info.id }).catch(console.error);
+  if (kb) call("select_device", { id: kb.info.id });
 });
 
 // ---- settings dialog ----
@@ -713,7 +718,7 @@ settingsDialog.addEventListener("click", (ev) => {
 });
 
 el("show-hidden").addEventListener("click", () => {
-  invoke("show_hidden", { show: !(current?.showHidden ?? false) }).catch(console.error);
+  call("show_hidden", { show: !(current?.showHidden ?? false) });
 });
 
 void tauri.event.listen<Snapshot>("snapshot", (e) => render(e.payload));

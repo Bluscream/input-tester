@@ -1,5 +1,7 @@
-//! Windows: swaps the window's big icon (taskbar, Alt+Tab), which Tauri does not expose:
-//! `WebviewWindow::set_icon` only sets the small (title bar) icon.
+//! Windows: swaps the window's big icon (Alt+Tab, unpinned taskbar button), which Tauri does
+//! not expose (`WebviewWindow::set_icon` only sets the small, title bar icon), and puts the
+//! same icon as an overlay badge on the taskbar button: a pinned button keeps showing its
+//! shortcut's icon, and the overlay is the supported way to mark it.
 #![allow(
     unsafe_code,
     reason = "Win32 icon FFI, confined to this module; each call has a SAFETY note"
@@ -31,9 +33,10 @@ pub fn set(hwnd: *mut c_void, png: Option<&[u8]>) -> Result<(), String> {
     let mut swap = SWAP.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(png) = png else {
         if let Some(s) = swap.take() {
+            overlay(hwnd, None);
             // SAFETY: `hwnd` is the app's live window; `previous` is the handle the window
             // had (or 0 for none), still owned by it. `ours` was created below, is no longer
-            // in use once replaced, and is destroyed exactly once.
+            // in use once replaced (the overlay was removed above), and is destroyed once.
             unsafe {
                 SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, s.previous);
                 DestroyIcon(s.ours as *mut c_void);
@@ -73,9 +76,40 @@ pub fn set(hwnd: *mut c_void, png: Option<&[u8]>) -> Result<(), String> {
         }
         None => previous,
     };
+    overlay(hwnd, Some(icon));
     *swap = Some(Swap {
         previous: original,
         ours: icon as isize,
     });
     Ok(())
+}
+
+/// Sets (or with `None` clears) the taskbar button's overlay badge. Best effort: a failure
+/// (no taskbar, COM unavailable) is logged and the big icon still applies.
+fn overlay(hwnd: *mut c_void, icon: Option<*mut c_void>) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
+    use windows::Win32::UI::WindowsAndMessaging::HICON;
+    use windows::core::{PCWSTR, w};
+
+    // SAFETY: COM is initialised on this thread (Tauri runs synchronous commands on the
+    // main thread, where WebView2 initialised it). `hwnd` is the app's live window and the
+    // icon (if any) a valid handle; the taskbar copies it, and we keep ours alive anyway
+    // until the overlay is cleared.
+    let result = unsafe {
+        CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER).and_then(
+            |list| {
+                list.HrInit()?;
+                let (handle, label) = match icon {
+                    Some(i) => (HICON(i), w!("KeySweeper")),
+                    None => (HICON::default(), PCWSTR::null()),
+                };
+                list.SetOverlayIcon(HWND(hwnd), handle, label)
+            },
+        )
+    };
+    if let Err(e) = result {
+        tracing::warn!("taskbar overlay icon: {e}");
+    }
 }

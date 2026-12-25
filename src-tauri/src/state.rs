@@ -205,7 +205,9 @@ impl App {
     fn apply_capture(self: &Arc<Self>, inner: &mut Inner) {
         inner.input_error = None;
         if inner.settings.input.capture != Capture::Hook {
+            // Dropping the hook releases everything; the lock cannot exist without it.
             inner.hook = None;
+            inner.locked = false;
             return;
         }
         if inner.hook.is_some() {
@@ -227,9 +229,8 @@ impl App {
                                 app.on_input(event);
                             }));
                         if handled.is_err() {
-                            tracing::error!("input handler panicked; ending the test or game");
-                            app.stop_test();
-                            app.stop_game();
+                            tracing::error!("input handler panicked; releasing input");
+                            app.release_all();
                         }
                     }
                 });
@@ -337,12 +338,18 @@ impl App {
         if !run.begin_advance() {
             return;
         }
+        // Also pin the device: a Skip or Reset during the delay must not make this advance
+        // apply to the next device.
+        let device = run.current().cloned();
         let (weak, id) = (self.me.clone(), inner.test_id);
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(ADVANCE_DELAY).await;
-            if let Some(app) = weak.upgrade()
-                && app.lock().test_id == id
-            {
+            let Some(app) = weak.upgrade() else { return };
+            let still = {
+                let inner = app.lock();
+                inner.test_id == id && inner.run.as_ref().and_then(Run::current) == device.as_ref()
+            };
+            if still {
                 app.advance(false);
             }
         });
@@ -446,11 +453,8 @@ impl App {
         match event {
             InputEvent::Key { code, down } => self.on_key(code, down),
             InputEvent::Failsafe => {
-                tracing::warn!("failsafe timeout reached; ending the test or game");
-                // The input layer has already released everything; the lock stays off.
-                self.lock().locked = false;
-                self.stop_test();
-                self.stop_game();
+                tracing::warn!("failsafe timeout reached; releasing input");
+                self.release_all();
             }
             InputEvent::Skip => {
                 tracing::info!("Alt+S: skip device");
@@ -607,8 +611,8 @@ impl App {
                 if let Some(app) = weak.upgrade()
                     && app.lock().test_id == id
                 {
-                    tracing::warn!("failsafe timer fired; ending the test");
-                    app.stop_test();
+                    tracing::warn!("failsafe timer fired; releasing input");
+                    app.release_all();
                 }
             });
         }
@@ -621,7 +625,9 @@ impl App {
     pub fn toggle_lock(&self) {
         {
             let mut inner = self.lock();
-            if inner.phase == Phase::Testing {
+            // Without the system hook (window-only capture, or it failed) nothing can be
+            // blocked; showing a lock would be a lie.
+            if inner.phase == Phase::Testing || inner.hook.is_none() {
                 return;
             }
             inner.locked = !inner.locked;
@@ -655,6 +661,21 @@ impl App {
         self.emit();
     }
 
+    /// The one path for "give everything back" (failsafe, its timer, a panic): the lock is
+    /// cleared first, so ending a test does not re-arm it, then the test and game end.
+    fn release_all(&self) {
+        {
+            let mut inner = self.lock();
+            inner.locked = false;
+            if let Some(hook) = &inner.hook {
+                hook.disarm();
+            }
+        }
+        self.stop_test();
+        self.stop_game();
+        self.emit();
+    }
+
     /// Back to the setup screen; the keyboard returns to the live preview (the app keeps
     /// driving the lighting until it closes).
     fn end_test(&self) {
@@ -684,8 +705,13 @@ impl App {
         self.set_window_mode(&s, false);
     }
 
+    /// Alt+R / the Reset progress button: only during a test (outside one, Alt+R reaches us
+    /// while the Lock is on and must not wipe the setup screen's progress).
     pub fn reset_test(&self) {
         let mut inner = self.lock();
+        if inner.phase != Phase::Testing {
+            return;
+        }
         inner.session.reset();
         inner.devices.reset_selected();
         self.push_lighting(&inner, Instant::now());
@@ -737,6 +763,14 @@ impl App {
     /// Ends any test, gives the keyboard its own lighting back (waiting briefly), then exits.
     pub fn quit(&self) {
         let (tx, rx) = mpsc::channel();
+        // Release first: ending a test must not re-arm the lock while exiting.
+        {
+            let mut inner = self.lock();
+            inner.locked = false;
+            if let Some(hook) = &inner.hook {
+                hook.disarm();
+            }
+        }
         self.end_test();
         let restore = self.lock().settings.lighting.restore_on_exit;
         self.send(Command::End {

@@ -390,7 +390,7 @@ impl Minesweeper {
         if now < at {
             return Some(HIDDEN); // the ripple has not reached it yet
         }
-        let settled = full_brightness(number_color(c.adjacent));
+        let settled = number_color(c.adjacent).full_brightness();
         let k = (now.duration_since(at).as_secs_f32() / FLASH.as_secs_f32()).min(1.0);
         Some(Rgb::WHITE.lerp(settled, k))
     }
@@ -549,17 +549,6 @@ impl ElapsedSince for Instant {
 
 fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
     (a.0 - b.0).hypot(a.1 - b.1)
-}
-
-/// Classic Minesweeper number colours (bright, for LEDs); 0 is a soft white.
-/// Scales `c` so its brightest channel is 255 (black stays black).
-fn full_brightness(c: Rgb) -> Rgb {
-    let max = c.r.max(c.g).max(c.b);
-    if max == 0 {
-        return c;
-    }
-    let scale = |v: u8| u8::try_from(u16::from(v) * 255 / u16::from(max)).unwrap_or(u8::MAX);
-    Rgb::new(scale(c.r), scale(c.g), scale(c.b))
 }
 
 /// An unopened key.
@@ -762,7 +751,7 @@ mod tests {
             }
         }
         assert!(saw_fade, "reveal flashes no longer fade");
-        assert_eq!(full_brightness(Rgb::new(0, 105, 30)), Rgb::new(0, 255, 72));
+        assert_eq!(Rgb::new(0, 105, 30).full_brightness(), Rgb::new(0, 255, 72));
     }
 
     #[test]

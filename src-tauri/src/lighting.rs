@@ -58,8 +58,23 @@ pub enum DeviceStatus {
     },
     Error {
         message: String,
+        /// Nothing answered at the address: `OpenRGB` may be missing or not running (the UI
+        /// offers to install or start it). Other errors are retried quietly.
+        unreachable: bool,
     },
 }
+
+/// The SDK server did not accept the connection.
+#[derive(Debug)]
+struct Unreachable(String);
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unreachable {}
 
 /// Reports from the worker back to the app.
 pub enum Report {
@@ -127,10 +142,14 @@ pub fn spawn(report: impl Fn(Report) + Send + Sync + 'static) -> mpsc::Unbounded
             }
             match &cmd {
                 Command::Connect { host, port, device } => {
-                    target = Some((host.clone(), *port, device.clone()));
+                    let next = (host.clone(), *port, device.clone());
+                    // Same keyboard (e.g. Reload after a dropped connection): keep its
+                    // original lighting. Another target starts over.
+                    if target.as_ref() != Some(&next) {
+                        stash = None;
+                    }
+                    target = Some(next);
                     retry = None;
-                    // A deliberate (re)connect starts over; the stash only bridges retries.
-                    stash = None;
                 }
                 Command::Disconnect | Command::End { .. } => {
                     target = None;
@@ -174,6 +193,7 @@ async fn attempt(
     tracing::warn!("openrgb: {e:#}; retrying in {}s", delay.as_secs());
     report(Report::Status(DeviceStatus::Error {
         message: format!("{e:#} (reconnecting automatically)"),
+        unreachable: e.downcast_ref::<Unreachable>().is_some(),
     }));
     Some(Retry {
         failures: failures + 1,
@@ -263,9 +283,14 @@ async fn connect(
     port: u16,
     device: Option<&str>,
 ) -> Result<(Connection, Vec<(u16, u16, String)>)> {
-    let mut client = OpenRgbClient::connect_to((host, port), PROTOCOL_VERSION)
-        .await
-        .with_context(|| format!("connecting to OpenRGB at {host}:{port}"))?;
+    let mut client = match OpenRgbClient::connect_to((host, port), PROTOCOL_VERSION).await {
+        Ok(c) => c,
+        // The TCP connection itself failed: nothing listens there.
+        Err(e @ openrgb2::OpenRgbError::ConnectionError { .. }) => {
+            return Err(Unreachable(format!("connecting to OpenRGB at {host}:{port}: {e}")).into());
+        }
+        Err(e) => return Err(e).with_context(|| format!("connecting to OpenRGB at {host}:{port}")),
+    };
     client
         .set_name(CLIENT_NAME)
         .await

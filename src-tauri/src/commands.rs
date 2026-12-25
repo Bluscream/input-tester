@@ -92,6 +92,11 @@ pub fn toggle_game(app: AppState<'_>) {
 /// `KeySweeper` while on; the app's own icon and title when `icon` is `None`.
 #[tauri::command]
 pub fn set_game_window(window: tauri::WebviewWindow, icon: Option<Vec<u8>>) -> Result<(), String> {
+    // A 64 px PNG is a few KB; anything far bigger is not what the page draws.
+    const MAX_ICON_BYTES: usize = 256 * 1024;
+    if icon.as_ref().is_some_and(|png| png.len() > MAX_ICON_BYTES) {
+        return Err("icon too large".to_owned());
+    }
     let app = window.app_handle();
     let (image, title) = match &icon {
         Some(png) => (
@@ -132,11 +137,11 @@ pub async fn openrgb_setup() -> Result<openrgb_setup::SetupView, String> {
 /// Installs with option `index`, then starts `OpenRGB` and reconnects.
 #[tauri::command]
 pub async fn openrgb_install(app: AppState<'_>, index: usize) -> Result<String, String> {
-    let message = blocking(move || openrgb_setup::install(index)).await??;
-    if !message.contains("Reboot") {
+    let done = blocking(move || openrgb_setup::install(index)).await??;
+    if !done.needs_reboot {
         start_and_reconnect(app.inner().clone()).await?;
     }
-    Ok(message)
+    Ok(done.message)
 }
 
 #[tauri::command]

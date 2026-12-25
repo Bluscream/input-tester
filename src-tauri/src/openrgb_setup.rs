@@ -65,8 +65,14 @@ pub fn view() -> SetupView {
     }
 }
 
+/// A finished install: what to tell the user, and whether it needs a reboot first.
+pub struct Installed {
+    pub message: String,
+    pub needs_reboot: bool,
+}
+
 /// Runs install option `index` of [`view`]'s list. Blocking, possibly for minutes.
-pub fn install(index: usize) -> Result<String, String> {
+pub fn install(index: usize) -> Result<Installed, String> {
     let plans = plans();
     let plan = plans
         .get(index)
@@ -81,12 +87,18 @@ pub fn install(index: usize) -> Result<String, String> {
         Err(e) => return Err(e.to_string()),
     }
     if plan.needs_reboot() {
-        return Ok("Installed. Reboot, then press Reload.".to_owned());
+        return Ok(Installed {
+            message: "Installed. Reboot, then press Reload.".to_owned(),
+            needs_reboot: true,
+        });
     }
     if !OPENRGB.is_installed() {
         return Err("the installer finished, but OpenRGB was not found afterwards".to_owned());
     }
-    Ok(OPENRGB.post_install.unwrap_or("Installed.").to_owned())
+    Ok(Installed {
+        message: OPENRGB.post_install.unwrap_or("Installed.").to_owned(),
+        needs_reboot: false,
+    })
 }
 
 /// Starts `OpenRGB` with its SDK server and waits (up to 20 s) until `addr` answers.
