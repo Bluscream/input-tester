@@ -508,7 +508,30 @@ function renderSetup(s: Snapshot): void {
 /** Built once: snapshots arrive many times a second, and replacing a button between press
  *  and release swallows the click. */
 const gameText = make("div", "gs-info");
+interface Hint { kind: "safe" | "mine" | "guess"; code: string }
+
+/** The last hint's message, shown in the bar while its key blinks. */
+let hintNote: { text: string; until: number } | null = null;
+
+function askHint(): void {
+  invoke<Hint | null>("game_hint")
+    .then((h) => {
+      if (!h) return;
+      const k = current?.keys.find((key) => key.code === h.code);
+      const name = k ? legend(k.name) : h.code;
+      const text = {
+        safe: `💡 ${name} is safe: open it`,
+        mine: `💡 ${name} is a mine: flag it`,
+        guess: `💡 No certain move. ${name} is the best guess`,
+      }[h.kind];
+      hintNote = { text, until: Date.now() + 3000 };
+      if (current) render(current);
+    })
+    .catch((e: unknown) => { console.error("game_hint failed:", e); });
+}
+
 const gameButtons = {
+  hint: action("💡 Hint", askHint),
   pause: action("⏸ Pause", () => { call("toggle_pause"); }),
   restart: action("New game", () => { call("restart_game"); }),
   quit: action("Quit", () => { call("toggle_game"); }),
@@ -581,6 +604,7 @@ function renderGame(g: GameView | null): void {
   // Only a running game pauses; the label flips to Resume while paused.
   gameButtons.pause.hidden = g.field === null || (g.state !== "playing" && !g.paused);
   gameButtons.pause.textContent = g.paused ? "▶ Resume" : "⏸ Pause";
+  gameButtons.hint.hidden = g.field === null || g.paused || g.state !== "playing";
   if (g.paused) {
     gameLine("⏸ Paused", { chip: `⏱ ${g.seconds}s` }, { hint: ["keys go to other apps; the field is kept"] });
     return;
@@ -601,7 +625,9 @@ function renderGame(g: GameView | null): void {
     ? ["key reveals · ", { key: "Shift" }, " + key flags"]
     : [{ key: "Enter" }, " new game"];
   if (g.field !== "full") hint.push(" · ", { key: "Esc" }, " quit");
-  gameLine(title, { chip: `💣 ${g.minesLeft}` }, { chip: `⏱ ${g.seconds}s` }, { hint });
+  // A fresh hint replaces the controls reminder while its key blinks.
+  const note = hintNote && Date.now() < hintNote.until && g.state === "playing" ? hintNote.text : null;
+  gameLine(title, { chip: `💣 ${g.minesLeft}` }, { chip: `⏱ ${g.seconds}s` }, note ? { chip: note } : { hint });
 }
 
 el("app-title").addEventListener("click", () => {

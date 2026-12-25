@@ -79,6 +79,11 @@ pub fn reload(app: AppState<'_>) {
 }
 
 #[tauri::command]
+pub fn game_hint(app: AppState<'_>) -> Option<input_tester_core::minesweeper::Hint> {
+    app.game_hint()
+}
+
+#[tauri::command]
 pub fn toggle_pause(app: AppState<'_>) {
     app.toggle_pause();
 }

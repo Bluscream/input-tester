@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use input_tester_core::KeyCode;
-use input_tester_core::minesweeper::{Field, Game, GameState};
+use input_tester_core::minesweeper::{Field, Game, GameState, Hint};
 
 use super::{App, Inner, Phase};
 
@@ -42,6 +42,20 @@ impl App {
         }
         self.animate();
         self.emit();
+    }
+
+    /// The game bar's Hint button: makes the suggested key blink and returns it.
+    pub fn game_hint(&self) -> Option<Hint> {
+        let hint = {
+            let mut inner = self.lock();
+            let hint = inner.game.as_mut()?.show_hint(Instant::now());
+            tracing::info!(?hint, "minesweeper: hint");
+            self.push_lighting(&inner, Instant::now());
+            hint
+        };
+        self.animate();
+        self.emit();
+        hint
     }
 
     /// Pauses or resumes the game (the game bar's button), so the player can type elsewhere.

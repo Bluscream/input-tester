@@ -111,6 +111,7 @@ fn main() -> anyhow::Result<()> {
             commands::toggle_game,
             commands::toggle_lock,
             commands::toggle_pause,
+            commands::game_hint,
             commands::restart_game,
             commands::set_game_window,
             commands::openrgb_setup,
