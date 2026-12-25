@@ -417,10 +417,18 @@ async fn connect(
         .get_all_controllers()
         .await
         .context("listing devices")?;
-    // First name per id wins: one USB device can appear as several OpenRGB devices.
+    // First name per id wins: one USB device can appear as several OpenRGB devices. On Linux
+    // the location is a hidraw node, whose ids are read from sysfs (only for a local server:
+    // the node names a device on the machine OpenRGB runs on).
+    let local = crate::hidraw::is_local_host(host);
     let mut names: Vec<(u16, u16, String)> = Vec::new();
     for c in controllers.iter() {
-        if let (Some(vid), Some(pid)) = usb_ids(c.location())
+        let ids = match usb_ids(c.location()) {
+            (Some(vid), Some(pid)) => Some((vid, pid)),
+            _ if local => crate::hidraw::usb_ids(c.location()),
+            _ => None,
+        };
+        if let Some((vid, pid)) = ids
             && !names.iter().any(|(v, p, _)| (*v, *p) == (vid, pid))
         {
             names.push((vid, pid, c.name().to_owned()));

@@ -5,6 +5,7 @@
 
 mod commands;
 mod devices;
+mod hidraw;
 mod lighting;
 mod openrgb_setup;
 mod run;
