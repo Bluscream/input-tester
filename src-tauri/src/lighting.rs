@@ -216,6 +216,28 @@ struct Connection<L> {
     saved: Option<Saved>,
     /// Host, port and device name it was made with, to reconnect for a restore.
     target: Target,
+    trace: Trace,
+}
+
+/// What the app itself put on a device: its live mode and the last colour frames it wrote or
+/// tried to write. A device still showing one of these has not been changed by anyone else.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Trace {
+    live_mode: String,
+    wrote: Vec<Vec<Color>>,
+}
+
+/// How many recent frames a [`Trace`] keeps: the device shows the last one that got through,
+/// which is the last or (after a failed write) the one before it.
+const TRACE_FRAMES: usize = 3;
+
+impl Trace {
+    fn wrote(&mut self, colors: &[Color]) {
+        if self.wrote.len() == TRACE_FRAMES {
+            self.wrote.remove(0);
+        }
+        self.wrote.push(colors.to_vec());
+    }
 }
 
 /// Lighting state from before the test.
@@ -234,6 +256,19 @@ type Target = (String, u16, Option<String>);
 struct Stash {
     target: Target,
     saved: Saved,
+    trace: Trace,
+}
+
+impl Stash {
+    /// Whether a device showing `mode` and `colors` still shows the app's doing (or its own
+    /// original): only then may the stash be put back. Anything else means the user changed the
+    /// lighting since the app let go, and that change wins over the old original.
+    fn still_ours(&self, mode: &str, colors: &[Color]) -> bool {
+        let mode_ok = mode == self.trace.live_mode || mode == self.saved.mode;
+        let colors_ok = colors == self.saved.colors.as_slice()
+            || self.trace.wrote.iter().any(|w| w.as_slice() == colors);
+        mode_ok && colors_ok
+    }
 }
 
 /// How long each step of a restore may take: the restore over the live connection, and
@@ -244,20 +279,29 @@ const STEP_TIMEOUT: Duration = Duration::from_millis(1500);
 /// retries. (A quit does not wait for this: an `End` cancels whatever runs; see [`run`].)
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How often a quit tries to restore a stash over a fresh connection, and the pause between.
+const STASH_TRIES: usize = 3;
+const STASH_RETRY_DELAY: Duration = Duration::from_millis(250);
+
 /// The most an `End` (quit) may take in all, every restore attempt included. `End` starts at
 /// once (it cancels any command in flight), so `App::quit` waits this long plus a margin.
 pub const END_BUDGET: Duration = Duration::from_secs(5);
 
 /// The original lighting of `target` after a take-over that read `taken` from the device:
-/// an unrestored stash of the same target wins, since after a failed restore the device shows
-/// the app's own colours. A stash of another target is left alone (it is restored separately).
-fn original(stash: &mut Option<Stash>, target: &Target, taken: Saved) -> Saved {
+/// an unrestored stash of the same target wins while the device still shows the app's own
+/// output (after a failed restore it does), and is dropped when the user has changed the
+/// lighting meanwhile. A stash of another target is left alone (it is restored separately).
+/// Returns the adopted stash's trace too: the device still shows those frames.
+fn original(stash: &mut Option<Stash>, target: &Target, taken: Saved) -> (Saved, Option<Trace>) {
     if stash.as_ref().is_some_and(|s| &s.target == target)
         && let Some(s) = stash.take()
     {
-        return s.saved;
+        if s.still_ours(&taken.mode, &taken.colors) {
+            return (s.saved, Some(s.trace));
+        }
+        tracing::info!("the lighting was changed since the app let go; keeping it");
     }
-    taken
+    (taken, None)
 }
 
 /// When to reconnect after an error, and how many retries have failed in a row.
@@ -450,6 +494,7 @@ async fn attempt<C: Connector>(
         *stash = Some(Stash {
             target: c.target,
             saved,
+            trace: c.trace,
         });
     }
     let delay = BACKOFF[failures.min(BACKOFF.len() - 1)];
@@ -512,15 +557,25 @@ async fn handle<C: Connector>(
                     .into_iter()
                     .map(|c| Color::new(c.r, c.g, c.b))
                     .collect();
+                c.trace.wrote(&colors);
                 bounded(STEP_TIMEOUT, "setting LED colours", c.link.set_leds(colors)).await?;
             }
         }
         Command::End { restore, done } => {
             let work = async {
                 let mut result = end_with_retry(connector, conn, restore, stash, report).await;
-                // Quitting during the reconnect backoff: the stash is all that is left.
-                if restore && result.is_ok() {
-                    result = restore_stash(connector, stash, report).await;
+                // Whatever is left in the stash (quitting during the reconnect backoff, or a
+                // failed restore just now) gets a few more tries within the budget.
+                if restore {
+                    for attempt in 0..STASH_TRIES {
+                        if stash.is_none() {
+                            break;
+                        }
+                        if attempt > 0 {
+                            tokio::time::sleep(STASH_RETRY_DELAY).await;
+                        }
+                        result = restore_stash(connector, stash, report).await;
+                    }
                 }
                 result
             };
@@ -581,10 +636,18 @@ async fn connect_device<C: Connector>(
         link,
         saved: None,
         target: target.clone(),
+        trace: Trace::default(),
     });
     bounded(CONNECT_TIMEOUT, "taking over the device", take_over(c)).await?;
     report_device(c, report);
-    c.saved = c.saved.take().map(|taken| original(stash, &target, taken));
+    if let Some(taken) = c.saved.take() {
+        let (saved, inherited) = original(stash, &target, taken);
+        c.saved = Some(saved);
+        // The frames the app wrote before the reconnect are what the device still shows.
+        if let Some(old) = inherited {
+            c.trace.wrote = old.wrote;
+        }
+    }
     report_connected(c, report);
     Ok(())
 }
@@ -606,6 +669,10 @@ async fn take_over<L: Link>(c: &mut Connection<L>) -> Result<()> {
         colors: state.colors,
         mode: state.active,
     });
+    c.trace = Trace {
+        live_mode: live.clone(),
+        wrote: Vec::new(),
+    };
     tracing::debug!(mode = %live, "switching to the live per-LED mode");
     c.link.set_mode(&live, true).await
 }
@@ -631,13 +698,22 @@ async fn end_with_retry<C: Connector>(
     let Some(Connection {
         saved: Some(saved),
         target,
+        trace,
         ..
     }) = conn.take()
     else {
         return Err(first);
     };
     tracing::warn!("restoring lighting failed: {first:#}; retrying over a new connection");
-    *stash = Some(Stash { target, saved });
+    // As in `attempt`: an older unrestored stash of the same device is its real original (a
+    // take-over cut short read the app's own colours); never overwrite it.
+    if stash.as_ref().is_none_or(|s| s.target != target) {
+        *stash = Some(Stash {
+            target,
+            saved,
+            trace,
+        });
+    }
     restore_stash(connector, stash, report)
         .await
         .map_err(|e| e.context(format!("{first:#}; then restoring over a new connection")))
@@ -654,16 +730,31 @@ async fn restore_stash<C: Connector>(
     stash: &mut Option<Stash>,
     report: &impl Fn(Report),
 ) -> Result<()> {
-    let Some(Stash { target, saved }) = stash.clone() else {
+    let Some(Stash {
+        target,
+        saved,
+        trace,
+    }) = stash.clone()
+    else {
         return Ok(());
     };
     let connecting = connector.connect(&target);
     let what = "reconnecting to restore the lighting";
-    let (link, _) = bounded(STEP_TIMEOUT, what, connecting).await?;
+    let (mut link, _) = bounded(STEP_TIMEOUT, what, connecting).await?;
+    let now = bounded(STEP_TIMEOUT, "reading the device", link.read_state()).await?;
+    if stash
+        .as_ref()
+        .is_some_and(|s| !s.still_ours(&now.active, &now.colors))
+    {
+        tracing::info!("the lighting was changed since the app let go; not restoring over it");
+        *stash = None;
+        return Ok(());
+    }
     let mut fresh = Connection {
         link,
         saved: Some(saved),
         target,
+        trace,
     };
     let what = "restoring the lighting over a new connection";
     bounded(STEP_TIMEOUT, what, end(Some(&mut fresh), true, report)).await?;
