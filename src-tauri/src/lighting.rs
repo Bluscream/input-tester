@@ -207,6 +207,10 @@ struct Stash {
 /// connecting and restoring again over a fresh one.
 const STEP_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// How long connecting, or taking the device over, may take before the worker gives up and
+/// retries: so a queued `End` (quit) never waits behind a stuck server.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// The most an `End` (quit) may take in all, every restore attempt included; `App::quit` waits
 /// this long plus a margin. Three steps fit with room to spare.
 pub const END_BUDGET: Duration = Duration::from_secs(5);
@@ -316,8 +320,11 @@ async fn attempt(
     }
     // After any protocol error the stream may be out of sync: never reuse it. Keep the
     // original lighting, so the reconnect does not save the app's own colours as "original".
+    // An older unrestored stash of the same device is its real original (a take-over after a
+    // failed restore reads the app's own colours): never overwrite it.
     if let Some(c) = conn.take()
         && let Some(saved) = c.saved
+        && stash.as_ref().is_none_or(|s| s.target != c.target)
     {
         *stash = Some(Stash {
             target: c.target,
@@ -364,13 +371,26 @@ async fn handle(
             }
             report(Report::Status(DeviceStatus::Connecting));
             let (host, port, device) = &target;
-            let (mut c, names) = connect(host, *port, device.as_deref()).await?;
+            let (c, names) =
+                tokio::time::timeout(CONNECT_TIMEOUT, connect(host, *port, device.as_deref()))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(Unreachable(format!(
+                            "OpenRGB at {host}:{port} did not answer within {}s",
+                            CONNECT_TIMEOUT.as_secs()
+                        ))
+                        .into())
+                    })?;
             report(Report::Names(names));
-            take_over(&mut c).await?;
-            report_device(&c, report);
+            // In `conn` before the take-over, so a take-over cut off mid-way (or failing) still
+            // leaves its saved state for `attempt` to stash.
+            let c = conn.insert(c);
+            tokio::time::timeout(CONNECT_TIMEOUT, take_over(c))
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("taking over the device timed out")))?;
+            report_device(c, report);
             c.saved = c.saved.take().map(|taken| original(stash, &target, taken));
-            report_connected(&c, report);
-            *conn = Some(c);
+            report_connected(c, report);
         }
         Command::Disconnect => {
             let mut result = end_with_retry(conn, true, stash, report).await;
@@ -384,9 +404,13 @@ async fn handle(
         Command::Apply(colors) => {
             if let Some(c) = conn.as_ref().filter(|c| c.saved.is_some()) {
                 let colors = colors.into_iter().map(|c| Color::new(c.r, c.g, c.b));
-                c.controller
-                    .set_leds(colors)
+                tokio::time::timeout(STEP_TIMEOUT, c.controller.set_leds(colors))
                     .await
+                    .unwrap_or_else(|_| {
+                        Err(openrgb2::OpenRgbError::ProtocolError(
+                            "timed out".to_owned(),
+                        ))
+                    })
                     .context("setting LED colours")?;
             }
         }
@@ -443,14 +467,15 @@ async fn take_over(c: &mut Connection) -> Result<()> {
     if let Err(e) = builder.set_max_brightness() {
         tracing::debug!("mode {:?} has no brightness setting: {e}", live.name());
     }
+    // Saved before the switch, so a switch that fails or is cut off half-way can still be
+    // undone. (Apply only runs after this command, so nothing writes colours in between.)
+    tracing::info!(%mode, "saved lighting state; app drives the lighting now");
+    c.saved = Some(Saved { colors, mode });
     tracing::debug!(mode = live.name(), "switching to the live per-LED mode");
     builder
         .execute(&c.controller)
         .await
         .context("switching to the live per-LED mode")?;
-    // Only now may Apply write colours: everything it changes can be put back.
-    tracing::info!(%mode, "saved lighting state; app drives the lighting now");
-    c.saved = Some(Saved { colors, mode });
     Ok(())
 }
 
@@ -625,6 +650,7 @@ async fn end(conn: Option<&mut Connection>, restore: bool, report: &impl Fn(Repo
                 .await
                 .context("restoring colours")?;
         }
+        tracing::info!(mode = %saved.mode, "lighting restored");
     }
     c.saved = None;
     // Re-read either way, so the UI shows what the keyboard shows now.
