@@ -63,11 +63,21 @@ Grab the latest build from **[Releases](https://github.com/Bluscream/input-teste
 - **Windows 10/11:** `input-tester-windows-x64.exe` is a single portable executable. The
   [WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/) ships with
   Windows 11.
-- **Linux:** build from source for now (see below). Your user needs read access to
-  `/dev/input` (the `input` group).
+- **Linux (x64):** `input-tester-linux-x64.AppImage` runs on most distributions;
+  `input-tester_<version>_amd64.deb` is for Debian and Ubuntu; `input-tester-linux-x64` is the
+  bare binary (needs WebKitGTK 4.1 installed). Your user needs read access to `/dev/input`:
+  `sudo usermod -aG input $USER`, then log out and back in. Without it the app falls back to
+  reading keys from its own window only (no blocking, no device list).
 
 For RGB feedback, run [OpenRGB](https://openrgb.org) with its SDK server enabled (default
-port 6742). If it is missing or stopped, the app offers to install or start it.
+port 6742). If it is missing or stopped, the app offers to install or start it. On Linux it is
+found as a running SDK server, a Flatpak, a binary on `PATH`, or an AppImage whose name
+contains `openrgb` in `~/AppImages`, `~/Applications` or `~/.local/bin` (which **Start
+OpenRGB** then launches).
+
+The log is rewritten on every start: `$XDG_STATE_HOME/input-tester/input-tester.log` (usually
+`~/.local/state/input-tester/input-tester.log`) on Linux, `%TEMP%\input-tester.log` on Windows.
+Set `RUST_LOG=debug` for more detail.
 
 ## 🧭 Platform support
 
@@ -82,6 +92,12 @@ port 6742). If it is missing or stopped, the app offers to install or start it.
 > While blocking on Windows, key presses cannot be attributed to a specific keyboard: the hook
 > that swallows them runs before per-device Raw Input. They count toward the keyboard selected
 > in the app.
+>
+> On Linux each device is read separately, so keys and mouse input from devices other than the
+> selected one are ignored. Virtual devices (remappers such as xremap or keyd, ydotool, game
+> streaming hosts) are not listed. A remapper grabs the real keyboard and re-sends its keys
+> through its own virtual device, so with one running, input cannot be told apart by device
+> and counts toward the selected device, as on Windows.
 
 ## 🔧 Building
 
