@@ -107,7 +107,9 @@ const ORIGINAL_PREFIX: &str = "APPIMAGE_ORIGINAL_";
 /// A variable is put back to its saved original where the `AppRun` kept one. Otherwise only
 /// what points into `$APPDIR` goes: path-list entries inside it are dropped (a user's own
 /// `LD_LIBRARY_PATH` entries stay), and a variable left empty is removed. Values that are not
-/// `$APPDIR` paths (`GTK_THEME`, `GTK_IM_MODULE`) stay as they are.
+/// `$APPDIR` paths stay as they are; that includes `GTK_THEME`, which Tauri's GTK hook has
+/// already replaced with Adwaita without saving the user's value, so a child started from the
+/// `AppImage` gets Adwaita too.
 fn appimage_env_fixes(vars: &[(String, String)]) -> Vec<EnvFix> {
     let get = |name: &str| {
         vars.iter()
@@ -157,13 +159,23 @@ fn appimage_env_fixes(vars: &[(String, String)]) -> Vec<EnvFix> {
     fixes
 }
 
-/// Whether `path` is an ELF program (`AppImage`s are), not a launcher script or other file.
-fn is_elf(path: &Path) -> bool {
+/// Whether `header` (a file's first bytes) starts a native program for the platform: ELF on
+/// Unix (`AppImage`s are ELF), PE (`MZ`) on Windows. Scripts and other files are not.
+fn is_program_header(header: &[u8], windows: bool) -> bool {
+    if windows {
+        header.starts_with(b"MZ")
+    } else {
+        header.starts_with(b"\x7fELF")
+    }
+}
+
+/// Whether `path` is a native program for this platform, not a launcher script or other file.
+fn is_program(path: &Path) -> bool {
     use std::io::Read;
-    let mut magic = [0u8; 4];
+    let mut header = [0u8; 4];
     std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .is_ok_and(|()| magic == *b"\x7fELF")
+        .and_then(|mut f| f.read_exact(&mut header))
+        .is_ok_and(|()| is_program_header(&header, cfg!(windows)))
 }
 
 /// The systemd user unit `start` prefers when it exists.
@@ -188,7 +200,7 @@ fn appimage_in(dirs: &[PathBuf]) -> Option<PathBuf> {
             .filter_map(Result::ok)
             .filter(|e| is_openrgb_appimage(&e.file_name()))
             .map(|e| e.path())
-            .filter(|p| is_executable(p) && is_elf(p))
+            .filter(|p| is_executable(p) && is_program(p))
             .collect();
         found.sort();
         found.into_iter().next()
@@ -218,13 +230,19 @@ fn answers(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
 }
 
-/// How to start `OpenRGB` directly: an installed package first (when its program is an ELF
-/// file, not a wrapper script), else a found `AppImage`.
+/// How to start `OpenRGB` directly: an installed package first (when its program is a native
+/// program, not a wrapper script), else a found `AppImage`.
 fn launch_command() -> Option<Command> {
     OPENRGB
         .launch_command()
-        .filter(|cmd| is_elf(Path::new(cmd.get_program())))
+        .filter(|cmd| is_program(Path::new(cmd.get_program())))
         .or_else(|| appimage().map(Command::new))
+}
+
+/// Whether `OpenRGB` can be started: the same check `start` uses, so the banner never offers
+/// "Start" for something `start` would then not find.
+fn startable() -> bool {
+    systemd_unit() || launch_command().is_some()
 }
 
 /// Blocking (runs `flatpak info`, `PATH` lookups and a short connection attempt).
@@ -234,7 +252,7 @@ pub fn view(addr: Option<SocketAddr>, connected: bool) -> SetupView {
     let running = connected || addr.is_some_and(answers);
     SetupView {
         running,
-        installed: running || systemd_unit() || OPENRGB.is_installed() || appimage().is_some(),
+        installed: running || startable(),
         plans: plans()
             .iter()
             .map(|p| PlanView {
@@ -263,7 +281,7 @@ pub fn install(index: usize) -> Result<Installed, String> {
     match plan.run(Elevation::Gui) {
         Ok(_) => {}
         // Some managers fail when it is already there; trust the probe over the exit code.
-        Err(e) if OPENRGB.is_installed() => {
+        Err(e) if startable() => {
             tracing::warn!("installer reported {e}, but OpenRGB is present");
         }
         Err(e) => return Err(e.to_string()),
@@ -274,7 +292,7 @@ pub fn install(index: usize) -> Result<Installed, String> {
             needs_reboot: true,
         });
     }
-    if !OPENRGB.is_installed() {
+    if !startable() {
         return Err("the installer finished, but OpenRGB was not found afterwards".to_owned());
     }
     Ok(Installed {
@@ -300,7 +318,7 @@ pub fn start(addr: SocketAddr) -> Result<(), String> {
                 "systemctl --user start {SYSTEMD_UNIT} failed ({status})"
             ));
         }
-        return wait_for(addr);
+        return wait_for(addr, unit_failed);
     }
     // A fixed program and one fixed argument: nothing passes through a shell.
     let mut cmd = launch_command().ok_or("OpenRGB was not found")?;
@@ -316,17 +334,40 @@ pub fn start(addr: SocketAddr) -> Result<(), String> {
         };
     }
     tracing::info!(program = ?cmd.get_program(), "starting OpenRGB");
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("could not start OpenRGB: {e}"))?;
-    wait_for(addr)
+    wait_for(addr, move || {
+        let exited = child.try_wait().ok().flatten()?;
+        Some(format!("OpenRGB exited right away ({exited})."))
+    })
 }
 
-/// Waits (up to 20 s) until the SDK server at `addr` answers.
-fn wait_for(addr: SocketAddr) -> Result<(), String> {
+/// Whether `systemctl is-active` output means the unit is down (not running or starting).
+fn unit_down(is_active: &str) -> bool {
+    matches!(is_active.trim(), "failed" | "inactive")
+}
+
+/// Why `openrgb.service` is not coming up, if it is down.
+fn unit_failed() -> Option<String> {
+    let out = Command::new("systemctl")
+        .args(["--user", "is-active", SYSTEMD_UNIT])
+        .output()
+        .ok()?;
+    unit_down(&String::from_utf8_lossy(&out.stdout))
+        .then(|| format!("{SYSTEMD_UNIT} failed; see `journalctl --user -u openrgb` for why."))
+}
+
+/// Waits (up to 20 s) until the SDK server at `addr` answers; stops early when `gone` reports
+/// that `OpenRGB` is no longer running.
+fn wait_for(addr: SocketAddr, mut gone: impl FnMut() -> Option<String>) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if answers(addr) {
             return Ok(());
+        }
+        if let Some(why) = gone() {
+            return Err(why);
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -447,16 +488,48 @@ mod tests {
     }
 
     #[test]
-    fn elf_files_only() -> std::io::Result<()> {
-        let dir = std::env::temp_dir().join(format!("it-elf-{}", std::process::id()));
+    fn program_headers_per_platform() {
+        let elf = b"\x7fELF\x02\x01\x01\0";
+        let pe = b"MZ\x90\0\x03\0";
+        assert!(is_program_header(elf, false));
+        assert!(!is_program_header(pe, false), "an .exe is no Linux program");
+        assert!(is_program_header(pe, true), "OpenRGB.exe");
+        assert!(!is_program_header(elf, true));
+        for windows in [false, true] {
+            assert!(!is_program_header(b"#!/bin/sh\n", windows), "scripts never");
+            assert!(!is_program_header(b"@echo off", windows));
+            assert!(!is_program_header(b"", windows));
+        }
+    }
+
+    #[test]
+    fn programs_on_disk() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("it-prog-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
-        let (elf, script) = (dir.join("elf"), dir.join("script"));
-        std::fs::write(&elf, b"\x7fELF\x02\x01")?;
+        let (native, script) = (dir.join("native"), dir.join("script"));
+        let header: &[u8] = if cfg!(windows) {
+            b"MZ\x90\0"
+        } else {
+            b"\x7fELF\x02\x01"
+        };
+        std::fs::write(&native, header)?;
         std::fs::write(&script, b"#!/bin/sh\n")?;
-        let result = (is_elf(&elf), is_elf(&script), is_elf(&dir.join("missing")));
+        let result = (
+            is_program(&native),
+            is_program(&script),
+            is_program(&dir.join("missing")),
+        );
         std::fs::remove_dir_all(&dir)?;
         assert_eq!(result, (true, false, false));
         Ok(())
+    }
+
+    #[test]
+    fn unit_states() {
+        assert!(unit_down("failed\n"));
+        assert!(unit_down("inactive"));
+        assert!(!unit_down("active\n"));
+        assert!(!unit_down("activating"), "still starting: keep waiting");
     }
 
     #[test]
