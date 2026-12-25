@@ -203,6 +203,8 @@ body[data-phase="testing"] .devices { display: none; }
 .board.game .key span { font-size: clamp(10px, 1.6cqw, 22px); text-shadow: 0 0 4px #000, 0 0 2px #000; }
 .board.game .key::after { transition: opacity 60ms, background-color 60ms; }
 body.playing-game .legend, body.playing-game #unmapped { display: none; }
+#app-title { display: flex; align-items: center; gap: 8px; }
+.logo { width: 24px; height: 24px; }
 /* Toggle buttons fill with colour while on. */
 button.toggle[aria-pressed="true"] { background: #b45309; border-color: #b45309; color: #fff; }
 .game-status button { margin-left: 12px; padding: 2px 10px; font-size: 12px; vertical-align: middle; }

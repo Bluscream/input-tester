@@ -510,10 +510,18 @@ let sweeperLook = false;
 function renderSweeperLook(on: boolean): void {
   if (on === sweeperLook) return;
   sweeperLook = on;
-  el("app-title").textContent = on ? "KeySweeper" : "Input Tester";
+  el("app-name").textContent = on ? "KeySweeper" : "Input Tester";
   document.title = on ? "KeySweeper" : "Input Tester";
+  const logo = el<HTMLImageElement>("app-logo");
+  if (!on) logo.src = "logo.png";
   const icon = on ? bombPng() : Promise.resolve(null);
-  icon.then((png) => invoke("set_game_window", { icon: png })).catch(console.error);
+  icon
+    .then((png) => {
+      // The same bomb as the window icon.
+      if (png) logo.src = URL.createObjectURL(new Blob([new Uint8Array(png)], { type: "image/png" }));
+      return invoke("set_game_window", { icon: png });
+    })
+    .catch(console.error);
 }
 
 function renderGame(g: GameView | null): void {
@@ -528,15 +536,15 @@ function renderGame(g: GameView | null): void {
   gameButtons.restart.hidden = g.field === null;
   if (g.field === null) {
     gameText.textContent =
-      "💣 Minesweeper   ·   first key decides: main block, number pad, or Ins / Home / PgUp / Del / End / PgDn for the whole keyboard   ·   Esc: quit";
+      "First key decides: main block, number pad, or Ins / Home / PgUp / Del / End / PgDn for the whole keyboard   ·   Esc: quit";
     return;
   }
-  const face = g.state === "won" ? "😎 You win!" : g.state === "lost" ? "💥 Boom!" : "💣 Minesweeper";
+  const face = g.state === "won" ? "😎 You win!   ·   " : g.state === "lost" ? "💥 Boom!   ·   " : "";
   const field = { main: "main block", numpad: "number pad", full: "whole keyboard" }[g.field];
   const end = g.state === "playing" ? "" : "   ·   Enter: new game";
   const quit = g.field === "full" ? "" : "   ·   Esc: quit";
   gameText.textContent =
-    `${face}   ·   ${field}   ·   mines left ${g.minesLeft}   ·   ${g.seconds}s   ·   key: reveal   ·   Shift+key: flag${end}${quit}`;
+    `${face}${field}   ·   mines left ${g.minesLeft}   ·   ${g.seconds}s   ·   key: reveal   ·   Shift+key: flag${end}${quit}`;
 }
 
 el("app-title").addEventListener("click", () => {
