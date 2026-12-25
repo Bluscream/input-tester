@@ -18,7 +18,7 @@ interface KeyView {
   gameLabel: string | null;
 }
 
-interface GameView { state: "playing" | "won" | "lost"; minesLeft: number; field: "main" | "numpad" | null; seconds: number }
+interface GameView { state: "playing" | "won" | "lost"; minesLeft: number; field: "main" | "numpad" | "full" | null; seconds: number }
 
 type DeviceStatus =
   | { state: "disabled" }
@@ -474,22 +474,43 @@ function renderSetup(s: Snapshot): void {
 
 // ---- minesweeper easter egg ----
 
+/** Built once: snapshots arrive many times a second, and replacing a button between press
+ *  and release swallows the click. */
+const gameText = make("span");
+const pickField = (field: string) => () => { invoke("pick_game_field", { field }).catch(console.error); };
+const gameButtons = {
+  main: action("Main block", pickField("main")),
+  numpad: action("Number pad", pickField("numpad")),
+  full: action("⌨ Whole keyboard", pickField("full")),
+  restart: action("New game", () => { invoke("restart_game").catch(console.error); }),
+  quit: action("Quit", () => { invoke("toggle_game").catch(console.error); }),
+};
+el("game-status").append(gameText, ...Object.values(gameButtons));
+
 function renderGame(g: GameView | null): void {
   const status = el("game-status");
   status.hidden = g === null;
   document.body.classList.toggle("playing-game", g !== null);
   if (!g) return;
   status.dataset["state"] = g.state;
+  // Every action is a button (the key shortcuts are extras; the whole keyboard has none,
+  // since all its keys are cells).
+  const choosing = g.field === null;
+  gameButtons.main.hidden = !choosing;
+  gameButtons.numpad.hidden = !choosing;
+  gameButtons.full.hidden = !choosing;
+  gameButtons.restart.hidden = choosing;
   if (g.field === null) {
-    status.textContent =
-      "💣 Minesweeper   ·   press any key on the main block or the number pad to pick your field   ·   Esc: quit";
+    gameText.textContent =
+      "💣 Minesweeper   ·   pick a field, or press a key on the main block or the number pad   ·   Esc: quit";
     return;
   }
   const face = g.state === "won" ? "😎 You win!" : g.state === "lost" ? "💥 Boom!" : "💣 Minesweeper";
-  const field = g.field === "numpad" ? "number pad" : "main block";
+  const field = { main: "main block", numpad: "number pad", full: "whole keyboard" }[g.field];
   const end = g.state === "playing" ? "" : "   ·   Enter: new game";
-  status.textContent =
-    `${face}   ·   ${field}   ·   mines left ${g.minesLeft}   ·   ${g.seconds}s   ·   key: reveal   ·   Shift+key: flag${end}   ·   Esc: quit`;
+  const quit = g.field === "full" ? "" : "   ·   Esc: quit";
+  gameText.textContent =
+    `${face}   ·   ${field}   ·   mines left ${g.minesLeft}   ·   ${g.seconds}s   ·   key: reveal   ·   Shift+key: flag${end}${quit}`;
 }
 
 el("app-title").addEventListener("click", () => {

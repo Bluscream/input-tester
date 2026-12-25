@@ -30,7 +30,7 @@ use crate::{
 };
 use input_tester_capture::devices::{DeviceEvent, DeviceMonitor};
 use input_tester_core::device::{DeviceId, DeviceKind};
-use input_tester_core::minesweeper::{Game, GameState, GameView};
+use input_tester_core::minesweeper::{Field, Game, GameState, GameView};
 
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Frame interval while keys fade (~30 fps; also caps the `OpenRGB` update rate).
@@ -330,6 +330,33 @@ impl App {
         self.emit();
     }
 
+    /// Picks the minefield (a mouse click while the fields are offered).
+    pub fn pick_game_field(&self, field: Field) {
+        {
+            let mut inner = self.lock();
+            if !inner.game.as_mut().is_some_and(|g| g.pick(field)) {
+                return;
+            }
+            tracing::info!(?field, "minesweeper: field picked");
+            self.push_lighting(&inner, Instant::now());
+        }
+        self.emit();
+    }
+
+    /// Starts over (fields offered again), from the mouse; any time during a game.
+    pub fn restart_game(&self) {
+        {
+            let mut inner = self.lock();
+            if inner.game.is_none() {
+                return;
+            }
+            inner.game = Some(Self::new_game(&inner));
+            self.push_lighting(&inner, Instant::now());
+        }
+        self.animate();
+        self.emit();
+    }
+
     /// Ends the game, if one is running (exit combo, failsafe).
     fn stop_game(&self) {
         {
@@ -372,8 +399,10 @@ impl App {
             .held()
             .iter()
             .any(|k| k.0 == "ShiftLeft" || k.0 == "ShiftRight");
+        // On the whole keyboard Esc is a cell; that game is ended with the mouse.
+        let full = inner.game.as_ref().and_then(Game::field) == Some(Field::Full);
         match code.0 {
-            "Escape" => Self::end_game(inner),
+            "Escape" if !full => Self::end_game(inner),
             "Enter" | "F2" if state != GameState::Playing => {
                 inner.game = Some(Self::new_game(inner));
             }

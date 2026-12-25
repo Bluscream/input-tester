@@ -74,17 +74,30 @@ pub fn is_field_key(key: &LayoutKey, field: Field) -> bool {
         }
         // The number pad below the media row, tall Enter/+ and wide 0 included.
         Field::Numpad => key.testable && x >= 18.4 && y >= 1.4,
+        // Every key the hook sees, except: media keys and the knob (no LEDs on many boards,
+        // the shell acts on them), Shift (the flag modifier) and Win (opens the Start menu,
+        // the keyboard is not locked). Esc is a cell too: this field is started and ended
+        // with the mouse.
+        Field::Full => {
+            let code = key.code.0;
+            key.testable
+                && !code.starts_with("Media")
+                && !code.starts_with("Audio")
+                && !matches!(code, "ShiftLeft" | "ShiftRight" | "MetaLeft" | "MetaRight")
+        }
     }
 }
 
 /// Which part of the keyboard is the minefield.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Field {
     /// The main block: number row to bottom letter row (48 keys).
     Main,
     /// The number pad (17 keys).
     Numpad,
+    /// The whole keyboard (about 95 keys on a full-size board).
+    Full,
 }
 
 impl Field {
@@ -94,8 +107,31 @@ impl Field {
         match self {
             Self::Main => 8,
             Self::Numpad => 3,
+            Self::Full => 14,
         }
     }
+
+    /// Whether two keys are neighbours. The small fields compare centres; the whole
+    /// keyboard has wide keys (Space) and gaps between clusters, so there keys whose
+    /// outlines touch or nearly touch (including diagonally) are neighbours.
+    fn neighbours(self, a: &[f32; 4], b: &[f32; 4]) -> bool {
+        match self {
+            Self::Main | Self::Numpad => dist(centre(a), centre(b)) < NEIGHBOUR_DISTANCE,
+            Self::Full => {
+                let gap = |a0: f32, a1: f32, b0: f32, b1: f32| (a0.max(b0) - a1.min(b1)).max(0.0);
+                gap(a[0], a[0] + a[2], b[0], b[0] + b[2]) < FULL_NEIGHBOUR_GAP
+                    && gap(a[1], a[1] + a[3], b[1], b[1] + b[3]) < FULL_NEIGHBOUR_GAP
+            }
+        }
+    }
+}
+
+/// Outline gap (key units) under which two keys of the whole-keyboard field touch: bridges
+/// the spacing between the function row and the number row and between key clusters.
+const FULL_NEIGHBOUR_GAP: f32 = 0.55;
+
+fn centre(r: &[f32; 4]) -> (f32, f32) {
+    (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)
 }
 
 impl Minesweeper {
@@ -103,26 +139,25 @@ impl Minesweeper {
     #[must_use]
     pub fn new(keys: &[LayoutKey], field: Field, seed: u64) -> Self {
         let mines = field.mines();
+        let keys: Vec<&LayoutKey> = keys.iter().filter(|k| is_field_key(k, field)).collect();
         let cells: Vec<Cell> = keys
             .iter()
-            .filter(|k| is_field_key(k, field))
             .map(|k| Cell {
                 code: k.code,
-                centre: (k.rect[0] + k.rect[2] / 2.0, k.rect[1] + k.rect[3] / 2.0),
+                centre: centre(&k.rect),
                 mine: false,
                 flagged: false,
                 revealed_at: None,
                 adjacent: 0,
             })
             .collect();
-        let neighbours = cells
+        let neighbours = keys
             .iter()
             .enumerate()
             .map(|(i, a)| {
-                cells
-                    .iter()
+                keys.iter()
                     .enumerate()
-                    .filter(|&(j, b)| i != j && dist(a.centre, b.centre) < NEIGHBOUR_DISTANCE)
+                    .filter(|&(j, b)| i != j && field.neighbours(&a.rect, &b.rect))
                     .map(|(j, _)| j)
                     .collect()
             })
@@ -368,33 +403,61 @@ impl Minesweeper {
     }
 }
 
-/// A game on the keyboard: first both fields are offered, and the first key pressed in one of
-/// them picks it (that press is also the first reveal).
+/// A game on the keyboard: first the fields are offered. The first key pressed in the main
+/// block or the number pad picks that field (the press is also the first reveal); the whole
+/// keyboard is picked with the mouse ([`Game::pick`], which can pick any field).
 #[derive(Debug, Clone)]
 pub enum Game {
     Choosing {
         main: Box<Minesweeper>,
         numpad: Box<Minesweeper>,
+        full: Box<Minesweeper>,
     },
     Playing(Box<Minesweeper>),
 }
 
 impl Game {
-    /// Offers both fields; `seed` varies the mine layout.
+    /// Offers the fields; `seed` varies the mine layout.
     #[must_use]
     pub fn new(keys: &[LayoutKey], seed: u64) -> Self {
         Self::Choosing {
             main: Box::new(Minesweeper::new(keys, Field::Main, seed)),
             numpad: Box::new(Minesweeper::new(keys, Field::Numpad, seed.rotate_left(17))),
+            full: Box::new(Minesweeper::new(keys, Field::Full, seed.rotate_left(34))),
         }
     }
 
     fn fields(&self) -> impl Iterator<Item = &Minesweeper> {
         let (a, b) = match self {
-            Self::Choosing { main, numpad } => (Some(main.as_ref()), Some(numpad.as_ref())),
+            Self::Choosing { main, numpad, .. } => (Some(main.as_ref()), Some(numpad.as_ref())),
             Self::Playing(g) => (Some(g.as_ref()), None),
         };
         a.into_iter().chain(b)
+    }
+
+    /// Picks a field from the mouse. Not a move: the next key press is the first reveal and
+    /// gets the safe start. Returns `false` once a field is already picked.
+    pub fn pick(&mut self, field: Field) -> bool {
+        let Self::Choosing { main, numpad, full } = self else {
+            return false;
+        };
+        let slot = match field {
+            Field::Main => main,
+            Field::Numpad => numpad,
+            Field::Full => full,
+        };
+        let picked = std::mem::replace(slot, Box::new(Minesweeper::new(&[], field, 1)));
+        *self = Self::Playing(picked);
+        true
+    }
+
+    /// The picked field (`None` while choosing).
+    #[must_use]
+    pub fn field(&self) -> Option<Field> {
+        match self {
+            Self::Choosing { .. } => None,
+            Self::Playing(g) => Some(g.field),
+        }
     }
 
     #[must_use]
@@ -408,15 +471,16 @@ impl Game {
     /// Reveals (or with `flag`, flags) the key's cell, picking the field first if needed.
     /// Returns `true` if anything changed.
     pub fn press(&mut self, code: KeyCode, flag: bool, now: Instant) -> bool {
-        if let Self::Choosing { main, numpad } = self {
+        if let Self::Choosing { main, numpad, .. } = self {
             // Flags do not pick a field: there is nothing to flag before the first reveal.
             if flag {
                 return false;
             }
+            let empty = |f| Box::new(Minesweeper::new(&[], f, 1));
             let picked = if main.has_key(code) {
-                std::mem::replace(main, Box::new(Minesweeper::new(&[], Field::Main, 1)))
+                std::mem::replace(main, empty(Field::Main))
             } else if numpad.has_key(code) {
-                std::mem::replace(numpad, Box::new(Minesweeper::new(&[], Field::Numpad, 1)))
+                std::mem::replace(numpad, empty(Field::Numpad))
             } else {
                 return false;
             };
@@ -693,6 +757,68 @@ mod tests {
         }
         assert!(saw_fade, "reveal flashes no longer fade");
         assert_eq!(full_brightness(Rgb::new(0, 105, 30)), Rgb::new(0, 255, 72));
+    }
+
+    #[test]
+    fn the_whole_keyboard_is_picked_with_the_mouse() {
+        let map = LedMapping::resolve(&koorui_mk104(), Layout::Auto);
+        let mut g = Game::new(&map.keys, 5);
+        let now = Instant::now();
+        // Keys outside the two small fields pick nothing.
+        for key in ["Home", "Escape", "F5"] {
+            assert!(!g.press(KeyCode(key), false, now), "{key}");
+        }
+        assert_eq!(g.field(), None);
+        assert!(g.pick(Field::Full));
+        assert_eq!(g.field(), Some(Field::Full));
+        assert!(!g.pick(Field::Main));
+        // Picking is not a move: mines are placed by the first press, which is safe.
+        assert_eq!(g.mine_keys(), []);
+        assert!(g.press(KeyCode("Escape"), false, now));
+        assert_eq!(g.state(), GameState::Playing);
+        assert_eq!(g.mine_keys().len(), 14);
+    }
+
+    #[test]
+    fn the_whole_keyboard_field_excludes_shift_win_media_and_fn() {
+        let map = LedMapping::resolve(&koorui_mk104(), Layout::Auto);
+        let g = Minesweeper::new(&map.keys, Field::Full, 1);
+        assert!(g.has_key(KeyCode("Escape")));
+        for gone in [
+            "ShiftLeft",
+            "ShiftRight",
+            "MetaLeft",
+            "Fn",
+            "MediaPlayPause",
+            "AudioVolumeUp",
+        ] {
+            assert!(!g.has_key(KeyCode(gone)), "{gone}");
+        }
+        for kept in [
+            "F1",
+            "Space",
+            "Insert",
+            "ArrowUp",
+            "NumpadEnter",
+            "ControlLeft",
+            "Tab",
+            "KeyG",
+        ] {
+            assert!(g.has_key(KeyCode(kept)), "{kept}");
+        }
+        assert!(g.cells.len() > 85, "{}", g.cells.len());
+        // Space touches the keys around it; F1 reaches down to the number row.
+        let n = |code| g.neighbours[g.index(KeyCode(code)).unwrap_or(0)].len();
+        assert!(n("Space") >= 8, "Space has {}", n("Space"));
+        let f1 = g.index(KeyCode("F1")).unwrap_or(0);
+        let names: Vec<&str> = g.neighbours[f1]
+            .iter()
+            .map(|&j| g.cells[j].code.0)
+            .collect();
+        assert!(
+            names.contains(&"Digit1") || names.contains(&"Digit2"),
+            "{names:?}"
+        );
     }
 
     #[test]

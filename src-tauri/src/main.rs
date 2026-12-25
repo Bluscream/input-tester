@@ -107,6 +107,8 @@ fn main() -> anyhow::Result<()> {
             commands::reset_all,
             commands::reload,
             commands::toggle_game,
+            commands::pick_game_field,
+            commands::restart_game,
             commands::openrgb_setup,
             commands::openrgb_install,
             commands::openrgb_start,
