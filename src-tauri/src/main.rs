@@ -133,9 +133,11 @@ fn quit_on_signals(handle: tauri::AppHandle) {
 
 /// How long after the first quit signal another one forces an immediate exit. Shorter gaps are
 /// one event delivered twice (Ctrl+C or `timeout` signal the whole process group).
+#[cfg(unix)]
 const FORCE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Whether a quit signal at `now` should skip the orderly shutdown started at `first`.
+#[cfg(unix)]
 fn forces_exit(first: std::time::Instant, now: std::time::Instant) -> bool {
     now.saturating_duration_since(first) >= FORCE_AFTER
 }
@@ -229,6 +231,7 @@ mod tests {
         OsString::from(s)
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_a_later_second_signal_forces_exit() {
         let first = std::time::Instant::now();
