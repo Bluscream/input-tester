@@ -33,6 +33,7 @@ fn saved(mode: &str) -> Saved {
 fn trace() -> Trace {
     Trace {
         live_mode: "Direct".to_owned(),
+        default_mode: "Direct".to_owned(),
         wrote: vec![vec![Color::new(200, 0, 0)]],
     }
 }
@@ -45,16 +46,22 @@ fn a_stash_is_dropped_when_the_user_changed_the_device() {
         trace: trace(),
     };
     let red = [Color::new(200, 0, 0)];
-    assert!(stash.still_ours("Direct", &red), "the app's last frame");
     assert!(
-        stash.still_ours("Direct", &[Color::new(1, 2, 3)]),
+        stash.still_ours("Direct", &red, None),
+        "the app's last frame"
+    );
+    assert!(
+        stash.still_ours("Direct", &[Color::new(1, 2, 3)], None),
         "the original colours"
     );
     assert!(
-        !stash.still_ours("Direct", &[Color::new(7, 7, 7)]),
+        !stash.still_ours("Direct", &[Color::new(7, 7, 7)], None),
         "colours the user set"
     );
-    assert!(!stash.still_ours("Static", &red), "a mode the user picked");
+    assert!(
+        !stash.still_ours("Static", &red, None),
+        "a mode the user picked"
+    );
     // On a reconnect, the device's current state wins over a stale stash.
     let mut stale = Some(stash);
     let now = Saved {
@@ -71,11 +78,23 @@ fn a_stash_is_dropped_when_the_user_changed_the_device() {
 #[test]
 fn a_trace_keeps_the_last_frames() {
     let mut t = Trace::default();
-    for c in 0..5u8 {
-        t.wrote(&[Color::new(c, 0, 0)]);
+    for c in 0..600u16 {
+        let [lo, hi] = c.to_le_bytes();
+        let frame = [Color::new(lo, hi, 0)];
+        t.wrote(&frame);
+        t.wrote(&frame); // a repeated frame is kept once
     }
-    let firsts: Vec<u8> = t.wrote.iter().map(|w| w[0].r).collect();
-    assert_eq!(firsts, [2, 3, 4]);
+    assert_eq!(t.wrote.len(), TRACE_FRAMES);
+    assert_eq!(
+        t.wrote[0],
+        [Color::new(88, 0, 0)],
+        "frame 88 is the oldest kept"
+    );
+    assert_eq!(
+        t.wrote[TRACE_FRAMES - 1],
+        [Color::new(87, 2, 0)],
+        "frame 599 the newest"
+    );
 }
 
 fn target(device: &str) -> Target {
@@ -198,6 +217,13 @@ struct World {
     refuse: bool,
     /// audit7: this many `set_leds` calls pass before `fail_set_leds` starts counting.
     pass_set_leds_first: u32,
+    /// Colour channels are stored masked (`0xF8`: the device keeps 5 bits), as rounding
+    /// devices do; `0xFF` stores them as written.
+    round_mask: u8,
+    /// Switching to "Direct" loads these stored colours into the buffer.
+    direct_loads: Option<Color>,
+    /// When each `connect` started.
+    connects: Vec<tokio::time::Instant>,
 }
 
 const ORIGINAL: Color = Color::new(1, 2, 3);
@@ -221,6 +247,9 @@ impl World {
             fail_connect: 0,
             refuse: false,
             pass_set_leds_first: 0,
+            round_mask: 0xFF,
+            direct_loads: None,
+            connects: Vec::new(),
         }))
     }
 }
@@ -253,6 +282,12 @@ impl Link for FakeLink {
                 bail!("mode switch refused");
             }
             mode.clone_into(&mut w.state.active);
+            if mode == "Direct"
+                && let Some(loaded) = w.direct_loads
+            {
+                let n = w.state.colors.len();
+                w.state.colors = vec![loaded; n];
+            }
             let hang = w.hang_set_mode > 0;
             w.hang_set_mode = w.hang_set_mode.saturating_sub(1);
             (w.set_mode_delay, hang)
@@ -268,6 +303,11 @@ impl Link for FakeLink {
         let delay = lock(&self.0).set_leds_delay;
         tokio::time::sleep(delay).await;
         let mut w = lock(&self.0);
+        let mask = w.round_mask;
+        let colors: Vec<Color> = colors
+            .into_iter()
+            .map(|c| Color::new(c.r & mask, c.g & mask, c.b & mask))
+            .collect();
         if w.pass_set_leds_first > 0 {
             w.pass_set_leds_first -= 1;
             w.state.colors = colors;
@@ -288,6 +328,7 @@ impl Connector for Fake {
     async fn connect(&self, _target: &Target) -> Result<(FakeLink, Names)> {
         let (delay, hangs, fail, refuse) = {
             let mut w = lock(&self.0);
+            w.connects.push(tokio::time::Instant::now());
             let fail = w.fail_connect > 0;
             w.fail_connect = w.fail_connect.saturating_sub(1);
             (w.connect_delay, w.connect_hangs, fail, w.refuse)
@@ -601,3 +642,5 @@ async fn commands_behind_an_in_flight_connect_run_after_it() {
 
 #[path = "lighting_tests_audit.rs"]
 mod audit;
+#[path = "lighting_tests_audit8.rs"]
+mod audit8;

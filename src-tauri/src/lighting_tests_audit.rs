@@ -399,7 +399,7 @@ async fn p7_disconnect_fails_then_reconnect_then_disconnect_restores_original() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn p7_stale_stash_after_failed_disconnect_overrides_later_user_change() {
+async fn p7_stale_stash_does_not_override_a_later_user_change() {
     let world = World::new();
     let tx = start(&world);
     assert!(tx.send(connect_cmd()).is_ok());
@@ -486,7 +486,7 @@ async fn q7_classify_retake_sweep() {
 
 /// q7: quit during the backoff with only a stash; the single write on the fresh connection fails.
 #[tokio::test(start_paused = true)]
-async fn q7_stash_only_quit_one_failed_write_is_not_retried() {
+async fn q7_stash_only_quit_retries_after_a_failed_write() {
     let world = World::new();
     let tx = start(&world);
     assert!(tx.send(connect_cmd()).is_ok());

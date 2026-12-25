@@ -219,25 +219,56 @@ struct Connection<L> {
     trace: Trace,
 }
 
-/// What the app itself put on a device: its live mode and the last colour frames it wrote or
-/// tried to write. A device still showing one of these has not been changed by anyone else.
+/// What the app itself put on a device in this session (kept across reconnects): its live
+/// mode, the device's default mode, and the colour frames the app wrote or tried to write, plus
+/// what the device showed right after switching to the live mode (some load stored colours).
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Trace {
     live_mode: String,
+    /// The device's first mode, where `OpenRGB` usually puts it after a restart.
+    default_mode: String,
     wrote: Vec<Vec<Color>>,
 }
 
-/// How many recent frames a [`Trace`] keeps: the device shows the last one that got through,
-/// which is the last or (after a failed write) the one before it.
-const TRACE_FRAMES: usize = 3;
+/// How many distinct frames a [`Trace`] keeps. A session can write thousands (fades), and
+/// the device may show any one that got through before a run of failed writes; 512 frames of
+/// a full keyboard are about 200 KB.
+const TRACE_FRAMES: usize = 512;
+
+/// How far a colour channel the device reports may be from the one the app wrote and still
+/// count as the app's: devices round or quantise colours.
+const COLOUR_TOLERANCE: u8 = 8;
 
 impl Trace {
     fn wrote(&mut self, colors: &[Color]) {
+        if self
+            .wrote
+            .last()
+            .is_some_and(|last| last.as_slice() == colors)
+        {
+            return;
+        }
         if self.wrote.len() == TRACE_FRAMES {
             self.wrote.remove(0);
         }
         self.wrote.push(colors.to_vec());
     }
+}
+
+/// Whether two frames match within [`COLOUR_TOLERANCE`] per channel.
+fn close(a: &[Color], b: &[Color]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.r.abs_diff(y.r) <= COLOUR_TOLERANCE
+                && x.g.abs_diff(y.g) <= COLOUR_TOLERANCE
+                && x.b.abs_diff(y.b) <= COLOUR_TOLERANCE
+        })
+}
+
+/// An empty or all-black buffer: what a device reports after a restart, never a user's choice
+/// we could tell apart from that.
+fn blank(colors: &[Color]) -> bool {
+    colors.iter().all(|c| (c.r, c.g, c.b) == (0, 0, 0))
 }
 
 /// Lighting state from before the test.
@@ -260,14 +291,37 @@ struct Stash {
 }
 
 impl Stash {
-    /// Whether a device showing `mode` and `colors` still shows the app's doing (or its own
-    /// original): only then may the stash be put back. Anything else means the user changed the
-    /// lighting since the app let go, and that change wins over the old original.
-    fn still_ours(&self, mode: &str, colors: &[Color]) -> bool {
-        let mode_ok = mode == self.trace.live_mode || mode == self.saved.mode;
-        let colors_ok = colors == self.saved.colors.as_slice()
-            || self.trace.wrote.iter().any(|w| w.as_slice() == colors);
-        mode_ok && colors_ok
+    /// Whether the stash may still be put back on a device that now shows `mode` and `colors`
+    /// (`default` is its default mode as just read, if known).
+    ///
+    /// Losing the user's original lighting is worse than now and then restoring it over a later
+    /// change, so the stash is dropped only on positive evidence that the user changed the
+    /// lighting since the app let go:
+    /// - a mode that is none of the app's live mode, the original mode or the device's default
+    ///   mode (where a restarted `OpenRGB` puts it), or
+    /// - in the live mode, colours that are none of: empty or all black (a restart), the
+    ///   original colours, a frame the app wrote this session (within a small tolerance, for
+    ///   devices that round), or what the switch to the live mode loaded. With no frame known
+    ///   at all, nothing counts as evidence.
+    ///
+    /// Known false keep (accepted): a user who sets, in the live mode, exactly the original
+    /// colours (or black) gets the original mode back at quit. Audit round 8, finding 4: not
+    /// fixed, by design.
+    fn still_ours(&self, mode: &str, colors: &[Color], default: Option<&str>) -> bool {
+        let t = &self.trace;
+        let known_mode = mode == t.live_mode
+            || mode == self.saved.mode
+            || mode == t.default_mode
+            || Some(mode) == default;
+        if !known_mode {
+            return false;
+        }
+        // Only the live mode shows the colour buffer; in any other known mode it says nothing.
+        mode != t.live_mode
+            || blank(colors)
+            || colors == self.saved.colors.as_slice()
+            || t.wrote.is_empty()
+            || t.wrote.iter().any(|w| close(w, colors))
     }
 }
 
@@ -279,9 +333,13 @@ const STEP_TIMEOUT: Duration = Duration::from_millis(1500);
 /// retries. (A quit does not wait for this: an `End` cancels whatever runs; see [`run`].)
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// How often a quit tries to restore a stash over a fresh connection, and the pause between.
-const STASH_TRIES: usize = 3;
-const STASH_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// The pauses before a quit's further attempts to restore a stash over a fresh connection,
+/// spread over [`END_BUDGET`] so an `OpenRGB` that is just restarting is still reached.
+const STASH_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
 
 /// The most an `End` (quit) may take in all, every restore attempt included. `End` starts at
 /// once (it cancels any command in flight), so `App::quit` waits this long plus a margin.
@@ -296,7 +354,7 @@ fn original(stash: &mut Option<Stash>, target: &Target, taken: Saved) -> (Saved,
     if stash.as_ref().is_some_and(|s| &s.target == target)
         && let Some(s) = stash.take()
     {
-        if s.still_ours(&taken.mode, &taken.colors) {
+        if s.still_ours(&taken.mode, &taken.colors, None) {
             return (s.saved, Some(s.trace));
         }
         tracing::info!("the lighting was changed since the app let go; keeping it");
@@ -567,13 +625,11 @@ async fn handle<C: Connector>(
                 // Whatever is left in the stash (quitting during the reconnect backoff, or a
                 // failed restore just now) gets a few more tries within the budget.
                 if restore {
-                    for attempt in 0..STASH_TRIES {
+                    for delay in STASH_RETRY_DELAYS {
                         if stash.is_none() {
                             break;
                         }
-                        if attempt > 0 {
-                            tokio::time::sleep(STASH_RETRY_DELAY).await;
-                        }
+                        tokio::time::sleep(delay).await;
                         result = restore_stash(connector, stash, report).await;
                     }
                 }
@@ -643,9 +699,12 @@ async fn connect_device<C: Connector>(
     if let Some(taken) = c.saved.take() {
         let (saved, inherited) = original(stash, &target, taken);
         c.saved = Some(saved);
-        // The frames the app wrote before the reconnect are what the device still shows.
+        // The frames the app wrote before the reconnect are what the device may still show.
         if let Some(old) = inherited {
-            c.trace.wrote = old.wrote;
+            let now = std::mem::replace(&mut c.trace.wrote, old.wrote);
+            for frame in &now {
+                c.trace.wrote(frame);
+            }
         }
     }
     report_connected(c, report);
@@ -671,10 +730,18 @@ async fn take_over<L: Link>(c: &mut Connection<L>) -> Result<()> {
     });
     c.trace = Trace {
         live_mode: live.clone(),
+        default_mode: state.modes[0].name.clone(),
         wrote: Vec::new(),
     };
     tracing::debug!(mode = %live, "switching to the live per-LED mode");
-    c.link.set_mode(&live, true).await
+    c.link.set_mode(&live, true).await?;
+    // Some devices load stored colours on the switch: that is the app's doing too. (Unchanged
+    // colours are the original, which `still_ours` matches exactly, never with tolerance.)
+    let shown = c.link.read_state().await?;
+    if c.saved.as_ref().is_some_and(|s| s.colors != shown.colors) {
+        c.trace.wrote(&shown.colors);
+    }
+    Ok(())
 }
 
 /// [`end`], and when restoring failed, once more over a fresh connection (the old stream may
@@ -742,10 +809,13 @@ async fn restore_stash<C: Connector>(
     let what = "reconnecting to restore the lighting";
     let (mut link, _) = bounded(STEP_TIMEOUT, what, connecting).await?;
     let now = bounded(STEP_TIMEOUT, "reading the device", link.read_state()).await?;
-    if stash
-        .as_ref()
-        .is_some_and(|s| !s.still_ours(&now.active, &now.colors))
-    {
+    if stash.as_ref().is_some_and(|s| {
+        !s.still_ours(
+            &now.active,
+            &now.colors,
+            now.modes.first().map(|m| m.name.as_str()),
+        )
+    }) {
         tracing::info!("the lighting was changed since the app let go; not restoring over it");
         *stash = None;
         return Ok(());
