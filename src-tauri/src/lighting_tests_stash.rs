@@ -63,19 +63,62 @@ fn a_controller_adopts_only_its_own_stash() {
 }
 
 #[test]
-fn under_another_host_name_only_the_app_state_gives_way_to_the_stash() {
+fn a_stash_is_not_adopted_under_another_host_name() {
     let mut stashes = Stashes::default();
     stashes.put(stash_of("kbd", "Rainbow"));
     let (pc, own) = (server("pc.lan"), ident("kbd", "HID: /dev/hidraw1"));
-    // It shows something of its own: maybe another machine, so that is its original.
-    assert_eq!(stashes.adopt(&pc, &own, saved("Static")).0, saved("Static"));
-    // It shows the app's frame: no original. The stash stays, should it be another machine.
+    // Not even if it shows the app's frame: another machine's dark keyboard does as well.
     let app = Saved {
         colors: vec![APP],
         mode: "Direct".to_owned(),
     };
-    assert_eq!(stashes.adopt(&pc, &own, app).0, saved("Rainbow"));
+    for taken in [saved("Static"), app] {
+        let (got, inherited) = stashes.adopt(&pc, &own, taken.clone());
+        assert_eq!((got, inherited), (taken, None));
+    }
     assert_eq!(modes_pending(&stashes), ["Rainbow"]);
+}
+
+#[test]
+fn a_newer_stash_is_settled_only_by_the_older_ones_lighting() {
+    let mut stashes = Stashes::default();
+    let older = stashes.put(stash_of("kbd", "Rainbow"));
+    let app = Saved {
+        colors: vec![APP],
+        mode: "Direct".to_owned(),
+    };
+    let newer = stashes.put(Stash {
+        server: server("pc.lan"),
+        saved: app,
+        ..stash_of("kbd", "x")
+    });
+    let settled = |s: &Stashes, active: &str, color: Color| {
+        s.get(newer)
+            .map(|s| s.is_settled(&showing(active, &[color])))
+    };
+    let original = Color::new(1, 2, 3);
+    assert_eq!(
+        settled(&stashes, "Rainbow", original),
+        Some(false),
+        "not yet"
+    );
+    stashes.restored(older);
+    assert_eq!(settled(&stashes, "Rainbow", original), Some(true));
+    // Another machine's keyboard, still as the app left it: gets its own back.
+    assert_eq!(settled(&stashes, "Direct", APP), Some(false));
+    assert_eq!(settled(&stashes, "Rainbow", APP), Some(false));
+}
+
+#[test]
+fn an_older_stash_is_never_settled_by_a_newer_one() {
+    let mut stashes = Stashes::default();
+    let older = stashes.put(stash_of("kbd", "Rainbow"));
+    let newer = stashes.put(Stash {
+        server: server("pc.lan"),
+        ..stash_of("kbd", "Static")
+    });
+    stashes.restored(newer);
+    assert!(stashes.get(older).is_some_and(|s| s.aliases.is_empty()));
 }
 
 #[test]

@@ -44,6 +44,14 @@ impl From<&ModeData> for ModeInfo {
     }
 }
 
+fn ident_of(c: &Controller) -> DeviceIdent {
+    DeviceIdent {
+        name: c.name().to_owned(),
+        location: c.location().to_owned(),
+        serial: c.serial().to_owned(),
+    }
+}
+
 impl Link for SdkLink {
     fn name(&self) -> String {
         self.controller.name().to_owned()
@@ -51,6 +59,10 @@ impl Link for SdkLink {
 
     fn known(&self) -> &Known {
         &self.known
+    }
+
+    fn answered_as(&self) -> DeviceIdent {
+        ident_of(&self.controller)
     }
 
     fn led_names(&self) -> Vec<String> {
@@ -148,14 +160,7 @@ impl Connector for Sdk {
                 names.push((vid, pid, c.name().to_owned()));
             }
         }
-        let idents: Vec<DeviceIdent> = controllers
-            .iter()
-            .map(|c| DeviceIdent {
-                name: c.name().to_owned(),
-                location: c.location().to_owned(),
-                serial: c.serial().to_owned(),
-            })
-            .collect();
+        let idents: Vec<DeviceIdent> = controllers.iter().map(ident_of).collect();
         let index = match (exact, device) {
             // The stashed controller, also after a re-plug moved it to another location.
             (Some(want), _) => want.find(&idents).ok_or_else(|| {

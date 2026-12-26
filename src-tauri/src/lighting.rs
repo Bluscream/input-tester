@@ -143,6 +143,10 @@ trait Link: Send {
     fn name(&self) -> String;
     /// Exactly which controller this is, and what else the server listed with it.
     fn known(&self) -> &Known;
+    /// Which controller answered the last [`Self::read_state`]. SDK servers before protocol 6
+    /// address controllers by their place in the list, so after a rescan it can be another one
+    /// than [`Self::known`].
+    fn answered_as(&self) -> DeviceIdent;
     fn led_names(&self) -> Vec<String>;
     /// Re-reads the device's modes, active mode and colours.
     fn read_state(&mut self) -> impl Future<Output = Result<DeviceState>> + Send;
@@ -153,6 +157,23 @@ trait Link: Send {
         max_brightness: bool,
     ) -> impl Future<Output = Result<()>> + Send;
     fn set_leds(&mut self, colors: Vec<Color>) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// [`Link::read_state`], refused if another controller answered: nothing may be saved from it or
+/// written to it. (The connection is dropped then, and the right one looked up again.)
+async fn read_checked<L: Link>(link: &mut L) -> Result<DeviceState> {
+    let state = link.read_state().await?;
+    let (now, want) = (link.answered_as(), &link.known().ident);
+    if now != *want {
+        bail!(
+            "{:?} at {:?} answered instead of {:?} at {:?}: the device list changed",
+            now.name,
+            now.location,
+            want.name,
+            want.location
+        );
+    }
+    Ok(state)
 }
 
 /// Every `OpenRGB` device's USB vendor id, product id and name.
@@ -488,12 +509,7 @@ async fn attempt<C: Connector>(
     if let Some(c) = conn.take() {
         let server = c.server();
         if let Some(saved) = c.saved {
-            stashes.put(Stash {
-                server,
-                device: c.device,
-                saved,
-                trace: c.trace,
-            });
+            stashes.put(Stash::new(server, c.device, saved, c.trace));
         }
     }
     let delay = BACKOFF[failures.min(BACKOFF.len() - 1)];
@@ -664,7 +680,7 @@ async fn connect_device<C: Connector>(
 /// drives the lighting from then on, until `End` or `Disconnect` puts the remembered state back.
 async fn take_over<L: Link>(c: &mut Connection<L>) -> Result<()> {
     c.saved = None;
-    let state = c.link.read_state().await?;
+    let state = read_checked(&mut c.link).await?;
     if state.modes.is_empty() {
         bail!("{} reports no lighting modes.", c.link.name());
     }
@@ -682,7 +698,7 @@ async fn take_over<L: Link>(c: &mut Connection<L>) -> Result<()> {
     c.link.set_mode(&live, true).await?;
     // Some devices load stored colours on the switch: that is the app's doing too. (Unchanged
     // colours are the original.)
-    let shown = c.link.read_state().await?;
+    let shown = read_checked(&mut c.link).await?;
     if c.saved.as_ref().is_some_and(|s| s.colors != shown.colors) {
         c.trace.wrote(&shown.colors);
     }

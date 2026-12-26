@@ -46,15 +46,12 @@ fn ident(name: &str, location: &str) -> DeviceIdent {
 }
 
 fn stash_of(device: &str, mode: &str) -> Stash {
-    Stash {
-        server: ("127.0.0.1".to_owned(), 6742),
-        device: Known {
-            ident: ident(device, "HID: /dev/hidraw1"),
-            others: Vec::new(),
-        },
-        saved: saved(mode),
-        trace: trace(),
-    }
+    let device = Known {
+        ident: ident(device, "HID: /dev/hidraw1"),
+        others: Vec::new(),
+    };
+    let server = ("127.0.0.1".to_owned(), 6742);
+    Stash::new(server, device, saved(mode), trace())
 }
 
 /// What the device shows now: `active` with `colors`, its modes Direct, Rainbow, Static.
@@ -315,6 +312,10 @@ impl Link for FakeLink {
 
     fn known(&self) -> &Known {
         &self.1
+    }
+
+    fn answered_as(&self) -> DeviceIdent {
+        lock(&self.0).ident.clone()
     }
 
     fn led_names(&self) -> Vec<String> {
@@ -721,6 +722,8 @@ mod audit;
 mod audit10;
 #[path = "lighting_tests_audit11.rs"]
 mod audit11;
+#[path = "lighting_tests_audit12.rs"]
+mod audit12;
 #[path = "lighting_tests_audit8.rs"]
 mod audit8;
 #[path = "lighting_tests_audit9.rs"]

@@ -246,9 +246,11 @@ pub(super) fn user_switched_mode(saved: &Saved, trace: &Trace, now: &DeviceState
 /// A buffer merely within the tolerance of the original is not enough where the app may have
 /// put it there: in the live mode, or when it is also one of the app's frames (the original is
 /// dim and the app wrote black). Restoring once more is harmless, dropping the stash is not.
+/// A device that lists no LEDs yet (still starting) shows nothing of its colours either.
 pub(super) fn already_restored(saved: &Saved, trace: &Trace, now: &DeviceState) -> bool {
     let want = fit(&saved.colors, &now.colors);
     now.active == saved.mode
+        && (saved.colors.is_empty() || !now.colors.is_empty())
         && (want == now.colors
             || (now.active != trace.live_mode
                 && close(&want, &now.colors)
@@ -264,9 +266,35 @@ pub(super) struct Stash {
     pub device: Known,
     pub saved: Saved,
     pub trace: Trace,
+    /// Older stashes restored meanwhile that may be this same controller, reached under another
+    /// host name (see [`Stashes::restored`]).
+    pub aliases: Vec<Saved>,
 }
 
 impl Stash {
+    pub fn new(server: Server, device: Known, saved: Saved, trace: Trace) -> Self {
+        Self {
+            server,
+            device,
+            saved,
+            trace,
+            aliases: Vec::new(),
+        }
+    }
+
+    /// Whether a device in this state is the one an older stash was just restored on: this
+    /// stash was then taken from a device the app was driving, and is no original.
+    ///
+    /// That state is evidence only if the app cannot have put it there itself.
+    pub fn is_settled(&self, now: &DeviceState) -> bool {
+        let apps_own = now.active == self.trace.live_mode && self.trace.shows_a_frame(&now.colors);
+        !apps_own
+            && self
+                .aliases
+                .iter()
+                .any(|a| already_restored(a, &self.trace, now))
+    }
+
     /// Whether it belongs to this controller of this server.
     fn is_for(&self, server: &Server, device: &DeviceIdent) -> bool {
         self.device.ident == *device && same_server(&self.server, server)
@@ -302,8 +330,21 @@ impl Stashes {
         self.list.iter().find(|(i, _)| *i == id).map(|(_, s)| s)
     }
 
-    pub fn remove(&mut self, id: StashId) {
-        self.list.retain(|(i, _)| *i != id);
+    /// Takes out a stash whose lighting is back on its device.
+    ///
+    /// The same device may have a newer stash under another host name (`127.0.0.1` and the
+    /// machine's name): nothing tells for sure, so both were kept. Those newer ones remember
+    /// what was restored, and are dropped if their device turns out to show exactly that.
+    pub fn restored(&mut self, id: StashId) {
+        let Some(i) = self.list.iter().position(|(i, _)| *i == id) else {
+            return;
+        };
+        let (_, done) = self.list.remove(i);
+        for (_, newer) in &mut self.list[i..] {
+            if newer.device.ident == done.device.ident {
+                newer.aliases.push(done.saved.clone());
+            }
+        }
     }
 
     pub fn ids(&self) -> Vec<StashId> {
@@ -354,26 +395,21 @@ impl Stashes {
     /// device shows is no evidence of a user change). Another controller's stash is never
     /// adopted. Returns the adopted stash's trace too: the device may still show those frames.
     ///
-    /// The same controller on what may be another server (a host name instead of its address)
-    /// counts as well if it shows what the app wrote there: then `taken` is no original. That
-    /// stash stays pending, in case it is another machine after all.
+    /// The same controller under a host name that is not certainly this server's
+    /// ([`same_server`]) is another controller: a second machine can have the same keyboard on
+    /// the same node, and what it shows proves nothing (dark LEDs look like the app's frames).
+    /// Then `taken` is kept as that device's own, and both get restored.
     pub fn adopt(
         &mut self,
         server: &Server,
         device: &DeviceIdent,
         taken: Saved,
     ) -> (Saved, Option<Trace>) {
-        if let Some(i) = self.list.iter().position(|(_, s)| s.is_for(server, device)) {
-            let (_, s) = self.list.remove(i);
-            return (s.saved, Some(s.trace));
-        }
-        let app_state = |t: &Trace| taken.mode == t.live_mode && t.shows_a_frame(&taken.colors);
-        let alias = self.list.iter().map(|(_, s)| s);
-        match alias
-            .into_iter()
-            .find(|s| s.device.ident == *device && app_state(&s.trace))
-        {
-            Some(s) => (s.saved.clone(), Some(s.trace.clone())),
+        match self.list.iter().position(|(_, s)| s.is_for(server, device)) {
+            Some(i) => {
+                let (_, s) = self.list.remove(i);
+                (s.saved, Some(s.trace))
+            }
             None => (taken, None),
         }
     }
