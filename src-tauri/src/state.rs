@@ -684,7 +684,10 @@ impl App {
             self.push_lighting(&inner, Instant::now());
             inner.settings.clone()
         };
-        self.set_window_mode(&s, false);
+        // Unless the next test has already set the window up for itself.
+        if self.lock().phase != Phase::Testing {
+            self.set_window_mode(&s, false);
+        }
     }
 
     /// Alt+R / the Reset progress button: only during a test (outside one, Alt+R reaches us

@@ -118,6 +118,10 @@ Var ItWait             ; rounds waited for the app to quit
     ReadRegStr $ItResult SHCTX "${UNINSTKEY}" "UninstallString"
     ${If} $ItResult != ""
       StrCpy $ItWasInstalled 1
+      ; Where that one is: with /D=, $INSTDIR is the new folder already. The value is quoted.
+      StrCpy $ItResult $ItResult -1 1
+      ${GetParent} "$ItResult" $ItResult
+      StrCpy $ItOldExe "$ItResult\${MAINBINARYNAME}.exe"
     ${EndIf}
     InitPluginsDir
     !insertmacro ItSaveShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk" "it-startmenu.lnk"
