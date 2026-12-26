@@ -73,8 +73,10 @@ impl App {
                     // `start_test` makes window calls and takes the app lock: not on the async
                     // threads.
                     let starter = Arc::clone(&app);
-                    if let Err(e) =
-                        tauri::async_runtime::spawn_blocking(move || starter.start_test()).await
+                    if let Err(e) = tauri::async_runtime::spawn_blocking(move || {
+                        starter.start_test_for(Some(request));
+                    })
+                    .await
                     {
                         tracing::error!("--test: starting the test failed: {e}");
                         return;

@@ -601,8 +601,17 @@ impl App {
     }
 
     pub fn start_test(self: &Arc<Self>) {
+        self.start_test_for(None);
+    }
+
+    /// Starts the test; for a waiting `--test`, only while its `request` is the latest. Checked
+    /// under the lock: a stop raises the count first and then ends any test under the lock.
+    fn start_test_for(self: &Arc<Self>, request: Option<u64>) {
         let s = {
             let mut inner = self.lock();
+            if request.is_some_and(|r| r != self.test_requests.load(Ordering::SeqCst)) {
+                return;
+            }
             // Not while quitting either: nothing would end the test and its input block.
             if inner.phase == Phase::Testing || self.quitting.load(Ordering::SeqCst) {
                 return;

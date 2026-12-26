@@ -225,7 +225,7 @@ fn options_with_values_need_one() {
 #[test]
 fn empty_values_fail() {
     // `--config-dir "$UNSET"` must not end in a panic while the window opens.
-    for list in [["--config-dir", ""], ["--device", ""]] {
+    for list in [["--config-dir", ""], ["--device", ""], ["--device", " "]] {
         assert!(fails(&list), "{list:?}");
     }
 }
@@ -239,6 +239,50 @@ fn a_folder_name_need_not_be_unicode() {
         panic!("a valid command line");
     };
     assert_eq!(l.startup.config_dir, Some(PathBuf::from(dir)));
+}
+
+/// C1 of the round-12 audit.
+#[test]
+fn a_mistyped_log_level_fails() {
+    for bad in [
+        "wran",
+        "warning",
+        "information",
+        "verbose",
+        "none",
+        "",
+        " ",
+        "info,",
+        ",info",
+        "info warn",
+        "debug;x",
+        "a=b=c",
+        "=",
+        "=info",
+        "input_tester=",
+        "input_tester=wran",
+        "x[",
+        "input_tester",
+    ] {
+        assert!(fails(&["--log-level", bad]), "{bad:?}");
+    }
+    let Cli::Fail(text) = parse(&args(&["--log-level", "wran"])) else {
+        panic!("refused");
+    };
+    assert!(text.contains("\"wran\" is neither a level"), "{text}");
+    for good in [
+        "off",
+        "error",
+        "warn",
+        "INFO",
+        "debug",
+        "trace",
+        "input_tester=debug,info",
+        "warn,input_tester::lighting=trace",
+        "input_tester[span{a=1}]=debug,warn",
+    ] {
+        assert!(!fails(&["--log-level", good]), "{good:?}");
+    }
 }
 
 #[test]

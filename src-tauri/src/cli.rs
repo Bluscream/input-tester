@@ -104,8 +104,24 @@ impl From<FieldArg> for Field {
     }
 }
 
-/// Accepts what `RUST_LOG` accepts (`debug`, `input_tester=trace,info`, …).
+/// Accepts a level (`debug`) and `target=level` pairs, separated by commas, as `RUST_LOG` takes
+/// them. `RUST_LOG` also takes a bare target, meaning everything from it and nothing from the
+/// rest; here that is refused, since a mistyped level (`wran`) would silently hide the log.
 fn log_filter(value: &str) -> Result<String, String> {
+    use tracing_subscriber::filter::LevelFilter;
+    let level = |word: &str| !word.is_empty() && word.parse::<LevelFilter>().is_ok();
+    for part in value.split(',') {
+        let ok = match part.rsplit_once('=') {
+            Some((target, l)) => !target.trim().is_empty() && level(l),
+            None => level(part),
+        };
+        if !ok {
+            return Err(format!(
+                "{part:?} is neither a level (off, error, warn, info, debug, trace) nor \
+                 target=level"
+            ));
+        }
+    }
     tracing_subscriber::EnvFilter::try_new(value)
         .map(|_| value.to_owned())
         .map_err(|e| e.to_string())
@@ -121,6 +137,15 @@ fn folder() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
             Ok(dir)
         }
     })
+}
+
+/// A device id; a blank one (an unset shell variable) names none.
+fn device_id(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        Err("the id is empty".to_owned())
+    } else {
+        Ok(value.to_owned())
+    }
 }
 
 /// Without arguments, starts Input Tester (a window; reads every input device).
@@ -196,7 +221,7 @@ struct Args {
     #[arg(
         long,
         value_name = "ID",
-        value_parser = clap::builder::NonEmptyStringValueParser::new(),
+        value_parser = device_id,
         help = "Select this device once it is listed (an id as in the hidden list, e.g. \
                 usb:320f:505b)"
     )]
@@ -226,8 +251,8 @@ struct Args {
         value_name = "FILTER",
         value_parser = log_filter,
         help_heading = "Startup",
-        help = "Log detail: error, warn, info, debug, trace, or a RUST_LOG filter (overrides \
-                RUST_LOG)"
+        help = "Log detail: off, error, warn, info, debug, trace, or target=level pairs \
+                separated by commas, e.g. input_tester=debug,info (overrides RUST_LOG)"
     )]
     log_level: Option<String>,
 }

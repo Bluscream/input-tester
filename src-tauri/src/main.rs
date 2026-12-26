@@ -68,6 +68,15 @@ fn load_settings(path: &Path) -> Settings {
     }
 }
 
+/// Whether this program is the one inside the `AppImage` mounted at `appdir`. The variables of an
+/// `AppImage` alone say little: every program started from inside another one inherits them.
+fn runs_from_appimage(exe: &Path, appdir: Option<OsString>) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    appdir
+        .map(PathBuf::from)
+        .is_some_and(|dir| dir.is_absolute() && real(exe).starts_with(real(&dir)))
+}
+
 /// The `--config-dir` folder as an absolute path. A relative one is meant from where the user
 /// started the app: an `AppImage` changes into its own (read-only, temporary) mount before the
 /// app runs and leaves that folder in `OWD`.
@@ -269,7 +278,8 @@ fn main() -> anyhow::Result<()> {
             let dir = match &startup.config_dir {
                 Some(dir) => config_dir(
                     dir,
-                    std::env::var_os("APPIMAGE").is_some(),
+                    std::env::current_exe()
+                        .is_ok_and(|exe| runs_from_appimage(&exe, std::env::var_os("APPDIR"))),
                     std::env::var_os("OWD"),
                 )?,
                 None => app.path().app_config_dir()?,
@@ -384,6 +394,21 @@ mod tests {
         assert_eq!(dir("cfg", false), here);
         assert_eq!(config_dir(Path::new("cfg"), true, None).ok(), here);
         assert_eq!(config_dir(Path::new("cfg"), true, Some(os("x"))).ok(), here);
+    }
+
+    #[test]
+    fn only_the_program_inside_the_appimage_runs_from_it() {
+        let exe = abs("/tmp/.mount_x/usr/bin/input-tester");
+        let runs =
+            |appdir: Option<String>| runs_from_appimage(Path::new(&exe), appdir.as_deref().map(os));
+        assert!(runs(Some(abs("/tmp/.mount_x"))));
+        assert!(
+            !runs(Some(abs("/tmp/.mount_other"))),
+            "started from another"
+        );
+        assert!(!runs(Some(abs("/tmp/.mount_"))), "whole folder names");
+        assert!(!runs(Some(String::new())));
+        assert!(!runs(None));
     }
 
     #[test]
