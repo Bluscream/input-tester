@@ -49,13 +49,13 @@ Var ItWait             ; rounds waited for the app to quit
 
 ; ---- closing the app ------------------------------------------------------------------------
 
-; Sets $ItResult to 1 if a process runs from the installed exe, the way Tauri's own check does.
+; Sets $ItResult to 1 if a process runs from `exe`, the way Tauri's own check does.
 ; Uses $0 to $3.
-!macro ItCheckRunning
+!macro ItCheckRunning exe
   StrCpy $ItResult 0
   !insertmacro RestartManager_StartSession $RestartManagerSession
   ${If} $RestartManagerSession != ""
-    !insertmacro RestartManager_RegisterFile $RestartManagerSession "$INSTDIR\${MAINBINARYNAME}.exe"
+    !insertmacro RestartManager_RegisterFile $RestartManagerSession "${exe}"
     ${If} $0 = 0
       System::Call 'RSTRTMGR::RmGetList(p $RestartManagerSession, *i .r1, *i .r2, p 0, *i .r3) i .r0'
       ${If} $0 = ${ERROR_MORE_DATA}
@@ -66,18 +66,18 @@ Var ItWait             ; rounds waited for the app to quit
   ${EndIf}
 !macroend
 
-; Asks the installed app to quit if it is running, and waits up to 10 s for it to be gone (the
+; Asks the app installed as `exe` to quit if it is running, and waits up to 10 s for it to be gone (the
 ; app allows itself 5.5 s to restore the lighting). What still runs then is left to Tauri's
 ; check, which follows. `--quit` never opens a window: with nothing open it just exits.
 ;
 ; Versions before 0.1.15 do not know `--quit`: they would show an error box, or start. So the
 ; installed exe's version decides; Tauri's check closes the old ones as before.
-!macro ItQuitApp
-  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-    !insertmacro ItCheckRunning
+!macro ItQuitApp exe
+  ${If} ${FileExists} "${exe}"
+    !insertmacro ItCheckRunning "${exe}"
     ${If} $ItResult = 1
       ClearErrors
-      GetDLLVersion "$INSTDIR\${MAINBINARYNAME}.exe" $0 $1
+      GetDLLVersion "${exe}" $0 $1
       ${If} ${Errors}
         StrCpy $0 0
         StrCpy $1 0
@@ -89,10 +89,10 @@ Var ItWait             ; rounds waited for the app to quit
       ${EndIf}
       ${If} $0 U> 1
         DetailPrint "Asking ${PRODUCTNAME} to close (it restores the keyboard lighting first)"
-        Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --quit'
+        Exec '"${exe}" --quit'
         ${For} $ItWait 1 40
           Sleep 250
-          !insertmacro ItCheckRunning
+          !insertmacro ItCheckRunning "${exe}"
           ${If} $ItResult = 0
             ${ExitFor}
           ${EndIf}
@@ -138,7 +138,11 @@ Var ItWait             ; rounds waited for the app to quit
 
 !macro NSIS_HOOK_PREINSTALL
   Call ItSaveShortcuts
-  !insertmacro ItQuitApp
+  !insertmacro ItQuitApp "$INSTDIR\${MAINBINARYNAME}.exe"
+  ; Another folder was picked: the copy in the old one may be running (only asked, not closed).
+  ${If} $ItOldExe != "$INSTDIR\${MAINBINARYNAME}.exe"
+    !insertmacro ItQuitApp "$ItOldExe"
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
@@ -169,7 +173,7 @@ Var ItWait             ; rounds waited for the app to quit
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  !insertmacro ItQuitApp
+  !insertmacro ItQuitApp "$INSTDIR\${MAINBINARYNAME}.exe"
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

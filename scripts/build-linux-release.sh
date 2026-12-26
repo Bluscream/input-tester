@@ -34,10 +34,20 @@ version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 
 # rustc applies the last matching remap, so the general home comes first.
 home_real=$(realpath "$HOME")
-remaps="--remap-path-prefix=$HOME=/home/user"
-[[ $home_real != "$HOME" ]] && remaps+=" --remap-path-prefix=$home_real=/home/user"
-remaps+=" --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=$repo=/build"
-export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$remaps"
+remaps=("--remap-path-prefix=$HOME=/home/user")
+[[ $home_real != "$HOME" ]] && remaps+=("--remap-path-prefix=$home_real=/home/user")
+remaps+=("--remap-path-prefix=$CARGO_HOME=/cargo" "--remap-path-prefix=$repo=/build")
+# The encoded form separates flags by 0x1F, so paths may contain spaces. Cargo ignores RUSTFLAGS
+# when it is set: carry over what is there.
+flags=()
+if [[ -n ${CARGO_ENCODED_RUSTFLAGS:-} ]]; then
+    IFS=$'\x1f' read -ra flags <<<"$CARGO_ENCODED_RUSTFLAGS"
+elif [[ -n ${RUSTFLAGS:-} ]]; then
+    read -ra flags <<<"$RUSTFLAGS"
+fi
+flags+=("${remaps[@]}")
+CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f' && echo "${flags[*]}")
+export CARGO_ENCODED_RUSTFLAGS
 
 # Where the Tauri build puts its output: it runs cargo in src-tauri, so ask cargo from there
 # (a relative CARGO_TARGET_DIR resolves against that folder).
@@ -48,7 +58,8 @@ release=$target/release
 # The bundler (linuxdeploy) extracts itself under $TMPDIR and leaves that behind: give it a
 # private temporary folder and remove it afterwards, touching nothing else in /tmp.
 bundle_tmp=$(mktemp -d)
-trap 'rm -rf -- "$bundle_tmp"' EXIT
+check= # the folder for the leak check below, once it exists
+trap 'rm -rf -- "$bundle_tmp" ${check:+"$check"}' EXIT
 
 npx tauri build --no-bundle
 mkdir -p "$out"
@@ -75,7 +86,6 @@ for bin in "$out/input-tester-linux-x64" "$check/squashfs-root/usr/bin/input-tes
     echo "local paths in ${bin#"$out/"}: $n"
     leaks=$((leaks + n))
 done
-rm -rf -- "$check"
 if ((leaks > 0)); then
     echo "error: the binaries contain $leaks local build paths" >&2
     exit 1
