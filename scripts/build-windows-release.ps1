@@ -25,8 +25,13 @@ $remaps = @(
     "--remap-path-prefix=$rustupHome=C:\rustup",
     "--remap-path-prefix=$cargoHome=C:\cargo",
     "--remap-path-prefix=$repo=C:\build"
-) -join ' '
-$env:RUSTFLAGS = if ($env:RUSTFLAGS) { "$env:RUSTFLAGS $remaps" } else { $remaps }
+)
+# The encoded form separates flags by 0x1F, so paths may contain spaces. Cargo ignores RUSTFLAGS
+# when it is set: carry over what is there.
+$separator = [string][char]0x1F
+$flags = if ($env:CARGO_ENCODED_RUSTFLAGS) { $env:CARGO_ENCODED_RUSTFLAGS -split $separator }
+    elseif ($env:RUSTFLAGS) { $env:RUSTFLAGS.Trim() -split '\s+' }
+$env:CARGO_ENCODED_RUSTFLAGS = (@($flags) + $remaps | Where-Object { $_ }) -join $separator
 
 New-Item -ItemType Directory -Force $Out | Out-Null
 $portable = Join-Path $Out 'input-tester-windows-x64.exe'
@@ -53,7 +58,11 @@ $patterns = @($env:USERPROFILE, "Users\$env:USERNAME", "home/$env:USERNAME", $ca
 function Measure-Leaks([string]$file) {
     $bytes = [IO.File]::ReadAllBytes($file)
     $n = 0
-    foreach ($text in [Text.Encoding]::ASCII.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes)) {
+    if ($bytes.Length -eq 0) { return 0 }
+    # UTF-16 strings can start at an odd offset too.
+    $utf16 = [Text.Encoding]::Unicode
+    foreach ($text in [Text.Encoding]::ASCII.GetString($bytes), $utf16.GetString($bytes),
+        $utf16.GetString($bytes, 1, $bytes.Length - 1)) {
         foreach ($p in $patterns) {
             foreach ($form in ($p, $p.Replace('\', '/'), $p.Replace('\', '\\') | Select-Object -Unique)) {
                 $c = [regex]::Matches($text, [regex]::Escape($form), 'IgnoreCase').Count

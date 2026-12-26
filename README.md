@@ -58,12 +58,16 @@
 
 ## 📥 Download
 
-- **Windows 10/11:** the newest Windows build is
-  **[v0.1.3](https://github.com/Bluscream/input-tester/releases/tag/v0.1.3)**:
-  `input-tester-windows-x64.exe` is a single portable executable. The
+Get the files from the **[latest release](https://github.com/Bluscream/input-tester/releases/latest)**.
+Some releases are for one platform only; then take the newest one in the
+[list](https://github.com/Bluscream/input-tester/releases) that has files for yours.
+
+- **Windows 10/11 (x64):** `input-tester-windows-x64.exe` is a single portable executable.
+  Releases that also have `input-tester-windows-x64-setup.exe` can be installed per user
+  instead (no admin rights). The
   [WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/) ships with
-  Windows 11. Later releases are Linux-only for now.
-- **Linux (x64):** from the **[latest release](https://github.com/Bluscream/input-tester/releases/latest)**.
+  Windows 11.
+- **Linux (x64):**
   `input-tester-linux-x64.AppImage` runs on most distributions; `input-tester_<version>_amd64.deb`
   is for Debian and Ubuntu; `input-tester-linux-x64` is the bare binary (needs WebKitGTK 4.1
   installed). All three need **glibc 2.39 or newer**: Debian 13, Ubuntu 24.04, Fedora 40 or
@@ -97,7 +101,7 @@ Command line:
 | `--config-dir DIR` | Keeps settings in `DIR` instead of the per-user folder |
 | `--no-openrgb` | Leaves OpenRGB alone this run; the saved setting is kept |
 | `--minimized` | Starts with the window minimized |
-| `--log-level FILTER` | `error` … `trace`, or any `RUST_LOG` filter; overrides `RUST_LOG` |
+| `--log-level FILTER` | `off`, `error` … `trace`, or `target=level` pairs separated by commas (`input_tester=debug,info`); overrides `RUST_LOG` |
 | `-h`, `--help` / `-V`, `--version` | Print and exit without opening the window |
 
 `--stop` and `--quit` only talk to an open window: with none open they exit with status 1
@@ -170,7 +174,10 @@ The Linux release assets (bare binary, AppImage, .deb and `SHA256SUMS`, all from
 with build paths remapped so the binaries carry no local paths) come from
 `scripts/build-linux-release.sh [out-dir]`. On Windows, `npx tauri bundle --bundles nsis`
 after the build makes the per-user setup (no admin rights; Start Menu shortcut, and an opt-in
-"Start with Windows" question that the uninstaller undoes). A plain `npx tauri build` bundles
+"Start with Windows" question that the uninstaller undoes; an update keeps the earlier answer,
+and reinstalling the same version asks again). Installing over or removing a running copy asks
+it to quit first, so the lighting is restored, and shortcuts named "Input Tester" that already
+exist are kept as they are. A plain `npx tauri build` bundles
 every configured target.
 
 <details>
