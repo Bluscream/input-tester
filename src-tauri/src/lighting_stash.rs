@@ -21,8 +21,6 @@
 //!    device ([`related`]). On the same server, different entries are different devices.
 //! 3. Whoever writes to a device first marks the older related entries as disturbed
 //!    ([`Stashes::disturb`]), and those are written again. So the oldest is always written last.
-//!    Except when the device still shows exactly what the newer entry's own session left: a
-//!    restored older one was put back after that session, so it is on another device.
 //! 4. For that, a restored entry stays listed ([`Phase::Settled`]) while a newer related one is
 //!    still to be restored. This includes the lighting a live session just put back.
 //! 5. No entry is dropped because of what a device shows on a fresh connection, except that
@@ -31,14 +29,21 @@
 //! 6. Reading and writing one device is never done by two restores at once (`Shared::turn` in
 //!    `restore`), so no colours are written in an effect mode the other one just set.
 //!
-//! **Known limit.** Writing a restored entry again (rule 3) puts back what was saved, not what
-//! the user has picked since. One device, a failed session under each of two names, the second
-//! name dead: the original is put back over the first, the user picks another mode, and then the
-//! second name answers again. The device ends on the old original, not on the later choice. (Two
-//! machines can hit this only if the second one no longer shows the app's frame.) Reading the
-//! first name's device again before each such write would tell, but needs one more connection,
-//! to a server that may hang, inside the quit's budget and before every take-over; and after a
-//! write that landed late it would read the app's frame. An original is worth more than that.
+//! **Known limits.** Writing a restored entry again (rule 3) puts back what was saved, not what
+//! the user has picked since. So an older lighting of the user's own can win over a later choice,
+//! when after a failed session under each of two host names the second name is dead for a while:
+//! the original is put back over the first, the user picks another mode, and then the second name
+//! answers again. That happens
+//!
+//! - to one device behind both names, and
+//! - to the first of two machines with the same keyboard model, although only the second one's
+//!   lighting is written.
+//!
+//! What a device shows cannot tell the two apart: an exception for a second device that still
+//! showed its session's frame was tried, and left app frames on a single one. Reading the first
+//! name's device again before each such write would tell, but needs one more connection, to a
+//! server that may hang, inside the quit's budget and before every take-over; and after a write
+//! that landed late it would read the app's frame. An original is worth more than that.
 
 use std::collections::{HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -222,11 +227,6 @@ impl Trace {
     #[cfg(test)]
     pub fn frames(&self) -> impl Iterator<Item = &Vec<Color>> {
         self.frames.iter()
-    }
-
-    /// Whether the app wrote exactly this frame.
-    fn has_frame(&self, colors: &[Color]) -> bool {
-        self.seen.contains(&frame_hash(colors))
     }
 
     pub fn shows_a_frame(&self, colors: &[Color]) -> bool {
@@ -430,30 +430,11 @@ impl Stashes {
         })
     }
 
-    /// The device of the lighting taken as `id`, showing `now`, is about to be written to: older
-    /// related entries that were restored have to be written again after it (rule 3).
-    pub fn disturb(
-        &mut self,
-        id: StashId,
-        server: &Server,
-        device: &DeviceIdent,
-        now: &DeviceState,
-    ) {
-        // A blank buffer is no evidence: a restarted server shows one too.
-        let own = self.list.iter().find(|(_, s)| s.is_for(server, device));
-        let as_left = own.is_some_and(|(_, s)| {
-            now.active == s.trace.live_mode && !blank(&now.colors) && s.trace.has_frame(&now.colors)
-        });
+    /// The device of the lighting taken as `id` is about to be written to: older related
+    /// entries that were restored have to be written again after it (rule 3).
+    pub fn disturb(&mut self, id: StashId, server: &Server, device: &DeviceIdent) {
         for (i, s) in &mut self.list {
-            // The frame may also be the older one's original, put back.
-            let elsewhere = as_left
-                && !(now.active == s.saved.mode
-                    && close(&fit(&s.saved.colors, &now.colors), &now.colors));
-            if *i < id
-                && s.phase == Phase::Settled
-                && !elsewhere
-                && related(s.at(), (server, device))
-            {
+            if *i < id && s.phase == Phase::Settled && related(s.at(), (server, device)) {
                 s.phase = Phase::Disturbed;
             }
         }

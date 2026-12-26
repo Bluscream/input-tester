@@ -672,12 +672,9 @@ async fn connect_device<C: Connector>(
     });
     // First, so what this take-over saves never becomes a second stash of a re-plugged device.
     stashes.follow(&c.server(), &c.device);
-    bounded(
-        CONNECT_TIMEOUT,
-        "taking over the device",
-        take_over(c, stashes),
-    )
-    .await?;
+    // Lighting put back earlier under another host name may be this device's: due again.
+    stashes.disturb(c.id, &c.server(), &c.device.ident);
+    bounded(CONNECT_TIMEOUT, "taking over the device", take_over(c)).await?;
     report_device(c, report);
     if let Some(taken) = c.saved.take() {
         let adopted = stashes.adopt(c.id, &c.server(), &c.device.ident, taken);
@@ -701,7 +698,7 @@ async fn connect_device<C: Connector>(
 
 /// Remembers the device's mode and colours, then switches it to a live per-LED mode. The app
 /// drives the lighting from then on, until `End` or `Disconnect` puts the remembered state back.
-async fn take_over<L: Link>(c: &mut Connection<L>, stashes: &mut Stashes) -> Result<()> {
+async fn take_over<L: Link>(c: &mut Connection<L>) -> Result<()> {
     c.saved = None;
     let state = read_checked(&mut c.link).await?;
     if state.modes.is_empty() {
@@ -709,8 +706,6 @@ async fn take_over<L: Link>(c: &mut Connection<L>, stashes: &mut Stashes) -> Res
     }
     let index = live_mode(&c.link.name(), &state.modes)?;
     let live = state.modes[index].name.clone();
-    // Lighting put back earlier under another host name may be this device's: due again.
-    stashes.disturb(c.id, &c.server(), &c.device.ident, &state);
     // Saved before the switch, so a switch that fails or is cut off half-way can still be
     // undone. (Apply only runs after this command, so nothing writes colours in between.)
     tracing::info!(mode = %state.active, "saved lighting state; app drives the lighting now");

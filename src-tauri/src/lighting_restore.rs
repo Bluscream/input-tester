@@ -275,9 +275,9 @@ async fn restore_one<C: Connector>(
         return Ok(()); // The same controller has an older one.
     };
     let limit = turn_limit(1 + shared.stashes().due_relatives(id));
-    let before_write = |now: &DeviceState| {
+    let before_write = || {
         let device = &stash.device.ident;
-        shared.stashes().disturb(id, &stash.server, device, now);
+        shared.stashes().disturb(id, &stash.server, device);
         shared.changed.notify_waiters();
     };
     let what = "restoring the lighting over a new connection";
@@ -288,13 +288,9 @@ async fn restore_one<C: Connector>(
     Ok(())
 }
 
-/// Puts a stash back on its device, unless that already shows it. `before_write` gets what the
-/// device shows, just before it is changed.
-async fn put_back<L: Link>(
-    link: &mut L,
-    stash: &Stash,
-    before_write: impl FnOnce(&DeviceState),
-) -> Result<()> {
+/// Puts a stash back on its device, unless that already shows it. `before_write` runs just
+/// before the device is changed.
+async fn put_back<L: Link>(link: &mut L, stash: &Stash, before_write: impl FnOnce()) -> Result<()> {
     let Stash { saved, trace, .. } = stash;
     let now = read_checked(link).await?;
     if already_restored(saved, trace, &now) {
@@ -304,7 +300,7 @@ async fn put_back<L: Link>(
     if now.colors.is_empty() && !saved.colors.is_empty() && now.active == saved.mode {
         bail!("{} lists no LEDs yet", link.name());
     }
-    before_write(&now);
+    before_write();
     write_back(link, saved, trace, &now).await?;
     if now.colors.is_empty() && !saved.colors.is_empty() {
         bail!(

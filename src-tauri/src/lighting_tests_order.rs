@@ -431,10 +431,9 @@ async fn check_user(case: &UserCase) -> Result<bool, String> {
         assert!(tx.send(Command::Disconnect).is_ok());
         ms(90_000).await;
     }
-    // The known limit: one device, and a stash left under the dead name that answered again.
-    let limit = case.one_machine
-        && case.second == SecondName::Returns
-        && case.before.iter().any(|(host, _)| *host == 1);
+    // The known limit: a stash left under the dead name that answered again.
+    let limit =
+        case.second == SecondName::Returns && case.before.iter().any(|(host, _)| *host == 1);
     for (i, world) in hosts[..if case.one_machine { 1 } else { 2 }]
         .iter()
         .enumerate()

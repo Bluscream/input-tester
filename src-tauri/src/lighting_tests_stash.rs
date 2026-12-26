@@ -108,12 +108,7 @@ fn a_restored_stash_stays_until_newer_related_ones_are_restored() {
     assert_eq!(stashes.due(), [newer, other]);
     // The newer one is written: the older has to be written again after it.
     let NewerAt(pc, kbd) = newer_at();
-    stashes.disturb(
-        newer,
-        &pc,
-        &kbd,
-        &showing("Rainbow", &[Color::new(1, 2, 3)]),
-    );
+    stashes.disturb(newer, &pc, &kbd);
     assert_eq!(stashes.disturbed(), [older]);
     stashes.settle(newer);
     assert_eq!(
@@ -146,8 +141,7 @@ fn writing_an_older_stash_does_not_disturb_a_newer_one() {
     );
     stashes.settle(middle);
     let first = stash_of("kbd", "x");
-    let now = showing("Rainbow", &[Color::new(1, 2, 3)]);
-    stashes.disturb(older, &first.server, &first.device.ident, &now);
+    stashes.disturb(older, &first.server, &first.device.ident);
     assert_eq!(stashes.phase(middle), Some(Phase::Settled));
     assert_eq!(stashes.relatives(middle, true), [older]);
     assert_eq!(stashes.relatives(middle, false), [newest]);
@@ -276,48 +270,6 @@ fn near_colours_count_as_restored_only_if_the_app_did_not_put_them_there() {
         !already_restored(&own("Static"), &t, &showing("Rainbow", &near)),
         "another mode"
     );
-}
-
-/// Two machines: the newer one still shows its own session's frame, although the older entry was
-/// put back after that session. So that was another device.
-#[test]
-fn a_device_as_its_session_left_it_disturbs_nothing() {
-    let disturbed = |older: Saved, now: &DeviceState| {
-        let mut stashes = Stashes::default();
-        let id = add(
-            &mut stashes,
-            Stash {
-                saved: older,
-                ..stash_of("kbd", "x")
-            },
-        );
-        let mut session = alias_of("Direct");
-        session.trace.wrote(&[Color::new(0, 0, 0)]);
-        let newer = add(&mut stashes, session);
-        stashes.settle(id);
-        let NewerAt(pc, kbd) = newer_at();
-        stashes.disturb(newer, &pc, &kbd, now);
-        stashes.disturbed() == [id]
-    };
-    let frame = [APP]; // in `trace()`
-    assert!(!disturbed(saved("Rainbow"), &showing("Direct", &frame)));
-    assert!(disturbed(saved("Rainbow"), &showing("Rainbow", &frame)));
-    let near = [Color::new(201, 0, 0)];
-    assert!(
-        disturbed(saved("Rainbow"), &showing("Direct", &near)),
-        "only an exact frame counts"
-    );
-    let dark = [Color::new(0, 0, 0)];
-    assert!(
-        disturbed(saved("Rainbow"), &showing("Direct", &dark)),
-        "a restarted server shows a blank buffer too"
-    );
-    // The older one's original is that very frame.
-    let own = Saved {
-        colors: frame.to_vec(),
-        mode: "Direct".to_owned(),
-    };
-    assert!(disturbed(own, &showing("Direct", &frame)));
 }
 
 #[test]

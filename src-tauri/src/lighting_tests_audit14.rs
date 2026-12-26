@@ -361,11 +361,12 @@ async fn r3c_take_over_fails_once_after_the_users_change() {
     assert_eq!(shows(&world).0, "Rainbow", "the user's later choice");
 }
 
-/// R3d: two real machines with the same keyboard model. Machine A's original was put back and
-/// the user changed A's lighting afterwards. When machine B answers again, its restore must not
-/// make the app write A's old lighting once more.
+/// R3d, a known limit (`lighting_stash.rs`): two real machines with the same keyboard model.
+/// Machine A's original was put back and the user changed A's lighting afterwards. When machine B
+/// answers again, its restore makes the app write A's original once more. B gets its own back,
+/// and neither ever ends on an app frame.
 #[tokio::test(start_paused = true)]
-async fn r3d_two_machines_restore_of_b_rewrites_a() {
+async fn r3d_known_limit_restoring_machine_b_rewrites_machine_a() {
     let (a, b) = (kbd(false, ORIGINAL), kbd(false, Color::new(9, 0, 4)));
     let own_b = shows(&b);
     let (tx, states) = r3_setup(&a, &b).await;
@@ -373,12 +374,12 @@ async fn r3d_two_machines_restore_of_b_rewrites_a() {
     ms(120_000).await;
     drop(tx);
     assert_eq!(shows(&b), own_b, "machine B got its own back");
-    assert_eq!(shows(&a).0, "Rainbow", "machine A: the user's later choice");
+    assert_eq!(shows(&a), ("Wave".to_owned(), vec![ORIGINAL; 3]));
 }
 
-/// R3d through a new session on machine B instead of a background retry.
+/// R3d, the same limit through a new session on machine B instead of a background retry.
 #[tokio::test(start_paused = true)]
-async fn r3d_two_machines_session_on_b_leaves_a_alone() {
+async fn r3d_known_limit_a_session_on_machine_b_rewrites_machine_a() {
     let (a, b) = (kbd(false, ORIGINAL), kbd(false, Color::new(9, 0, 4)));
     let own_b = shows(&b);
     let (tx, states) = r3_setup(&a, &b).await;
@@ -389,7 +390,33 @@ async fn r3d_two_machines_session_on_b_leaves_a_alone() {
     ms(50).await;
     quit(&tx).await;
     assert_eq!(shows(&b), own_b, "machine B got its own back");
-    assert_eq!(shows(&a).0, "Rainbow", "machine A: the user's later choice");
+    assert_eq!(shows(&a), ("Wave".to_owned(), vec![ORIGINAL; 3]));
+}
+
+/// Round 15, the shortest case an exception to rule 3 broke: one device, and the user's own
+/// change is "Direct" with colours the app once wrote. When the dead name returns, the device
+/// has to end on the original, not on the app's frame that is stashed under that name.
+#[tokio::test(start_paused = true)]
+async fn an_app_frame_picked_by_the_user_does_not_cost_the_original() {
+    for (frame, how) in [3u8, 100]
+        .into_iter()
+        .flat_map(|frame| ["wait", "disconnect", "quit"].map(|how| (frame, how)))
+    {
+        let world = kbd(false, ORIGINAL);
+        let (tx, states) = r3_setup(&world, &world).await;
+        {
+            let mut w = lock(&world);
+            "Direct".clone_into(&mut w.state.active);
+            w.state.colors = vec![Color::new(frame, frame, frame); 3];
+        }
+        states[1].store(UP, Ordering::SeqCst);
+        match how {
+            "wait" => ms(120_000).await,
+            _ => assert_eq!(finish(&tx, how == "quit").await, Ok(())),
+        }
+        let own = ("Wave".to_owned(), vec![ORIGINAL; 3]);
+        assert_eq!(shows(&world), own, "frame {frame}, {how}");
+    }
 }
 
 // ---- R4: twins --------------------------------------------------------------------------------
