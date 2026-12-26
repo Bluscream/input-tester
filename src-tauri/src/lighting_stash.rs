@@ -9,6 +9,24 @@
 //! at once (the user switched devices or servers while `OpenRGB` was down). Each is restored on
 //! its own controller only, never adopted by or written to another; when it cannot be told
 //! which of two twins is the right one, it stays pending ([`Known::find`]).
+//!
+//! **Order of restores.** One device can be reached under two host names, and nothing tells
+//! that apart from two machines with the same keyboard. What is saved under the second name is
+//! then the app's own frame, not an original. The rules that give every device its original in
+//! both cases, whatever fails or is retried:
+//!
+//! 1. Every saved lighting has an age: its [`StashId`], given when it was first taken and kept
+//!    when a session adopts it or puts it back. Of one device, the oldest is the original.
+//! 2. Two entries on different servers whose devices look alike are *related*: they may be one
+//!    device ([`related`]). On the same server, different entries are different devices.
+//! 3. Whoever writes to a device first marks the older related entries as disturbed
+//!    ([`Stashes::disturb`]), and those are written again. So the oldest is always written last.
+//! 4. For that, a restored entry stays listed ([`Phase::Settled`]) while a newer related one is
+//!    still to be restored. This includes the lighting a live session just put back.
+//! 5. No entry is dropped because of what a device shows on a fresh connection, except that
+//!    entry's own lighting. On two real machines all this only repeats a restore.
+//! 6. Reading and writing one device is never done by two restores at once (`Shared::turn` in
+//!    `restore`), so no colours are written in an effect mode the other one just set.
 
 use std::collections::{HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -110,11 +128,23 @@ impl Known {
         }
     }
 
-    /// Same name, and no serials that say otherwise.
     fn may_be(&self, d: &DeviceIdent) -> bool {
-        let (a, b) = (&self.ident.serial, &d.serial);
-        d.name == self.ident.name && (a == b || a.is_empty() || b.is_empty())
+        self.ident.looks_like(d)
     }
+}
+
+impl DeviceIdent {
+    /// Same name, and no serials that say otherwise (an empty one says nothing).
+    fn looks_like(&self, d: &Self) -> bool {
+        let (a, b) = (&self.serial, &d.serial);
+        d.name == self.name && (a == b || a.is_empty() || b.is_empty())
+    }
+}
+
+/// Whether two entries may belong to one device reached under two host names. The location is
+/// left out: an entry not looked up since a re-plug still has the old one.
+fn related(a: (&Server, &DeviceIdent), b: (&Server, &DeviceIdent)) -> bool {
+    !same_server(a.0, b.0) && a.1.looks_like(b.1)
 }
 
 /// What the app itself put on a device in this session (kept across reconnects): its live
@@ -257,6 +287,17 @@ pub(super) fn already_restored(saved: &Saved, trace: &Trace, now: &DeviceState) 
                 && !trace.shows_a_frame(&now.colors)))
 }
 
+/// How far the restore of a stash is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Phase {
+    /// To be restored.
+    Due,
+    /// Restored; kept in case a newer related entry is written to the same device.
+    Settled,
+    /// Was restored, then its device was (or may have been) written to: to be restored again.
+    Disturbed,
+}
+
 /// A device's own lighting that is not restored yet, kept while there is no connection to
 /// restore it through (after an error, during the reconnect backoff).
 #[derive(Debug, Clone, PartialEq)]
@@ -266,9 +307,7 @@ pub(super) struct Stash {
     pub device: Known,
     pub saved: Saved,
     pub trace: Trace,
-    /// Older stashes restored meanwhile that may be this same controller, reached under another
-    /// host name (see [`Stashes::restored`]).
-    pub aliases: Vec<Saved>,
+    pub phase: Phase,
 }
 
 impl Stash {
@@ -278,30 +317,21 @@ impl Stash {
             device,
             saved,
             trace,
-            aliases: Vec::new(),
+            phase: Phase::Due,
         }
-    }
-
-    /// Whether a device in this state is the one an older stash was just restored on: this
-    /// stash was then taken from a device the app was driving, and is no original.
-    ///
-    /// That state is evidence only if the app cannot have put it there itself.
-    pub fn is_settled(&self, now: &DeviceState) -> bool {
-        let apps_own = now.active == self.trace.live_mode && self.trace.shows_a_frame(&now.colors);
-        !apps_own
-            && self
-                .aliases
-                .iter()
-                .any(|a| already_restored(a, &self.trace, now))
     }
 
     /// Whether it belongs to this controller of this server.
     fn is_for(&self, server: &Server, device: &DeviceIdent) -> bool {
         self.device.ident == *device && same_server(&self.server, server)
     }
+
+    fn at(&self) -> (&Server, &DeviceIdent) {
+        (&self.server, &self.device.ident)
+    }
 }
 
-/// Names one pending stash for as long as it is pending (its device's location may change).
+/// Names one saved lighting, and orders them by age: a smaller one was taken earlier.
 pub(super) type StashId = u64;
 
 /// The pending stashes, one per controller, oldest first.
@@ -312,17 +342,26 @@ pub(super) struct Stashes {
 }
 
 impl Stashes {
-    /// Adds a stash unless its controller has one already: that older one is the device's real
-    /// original (a take-over after a failed restore reads the app's own colours). Returns the
-    /// id of the one that is pending now.
-    pub fn put(&mut self, stash: Stash) -> StashId {
-        let same = |s: &Stash| s.is_for(&stash.server, &stash.device.ident);
-        if let Some((id, _)) = self.list.iter().find(|(_, s)| same(s)) {
-            return *id;
-        }
-        let id = self.next;
+    /// The id for a lighting taken now: newer than all others.
+    pub fn new_id(&mut self) -> StashId {
         self.next += 1;
-        self.list.push((id, stash));
+        self.next
+    }
+
+    /// Adds the lighting taken as `id`, unless its controller has an older one already: that is
+    /// the device's real original (a take-over after a failed restore reads the app's own
+    /// colours), and is due again. Returns the id of the one that is pending now.
+    pub fn put(&mut self, id: StashId, stash: Stash) -> StashId {
+        let same = |s: &Stash| s.is_for(&stash.server, &stash.device.ident);
+        if let Some((old, s)) = self.list.iter_mut().find(|(_, s)| same(s))
+            && *old <= id
+        {
+            s.phase = Phase::Due;
+            return *old;
+        }
+        self.list.retain(|(_, s)| !same(s));
+        let at = self.list.partition_point(|(i, _)| *i < id);
+        self.list.insert(at, (id, stash));
         id
     }
 
@@ -330,25 +369,97 @@ impl Stashes {
         self.list.iter().find(|(i, _)| *i == id).map(|(_, s)| s)
     }
 
-    /// Takes out a stash whose lighting is back on its device.
-    ///
-    /// The same device may have a newer stash under another host name (`127.0.0.1` and the
-    /// machine's name): nothing tells for sure, so both were kept. Those newer ones remember
-    /// what was restored, and are dropped if their device turns out to show exactly that.
-    pub fn restored(&mut self, id: StashId) {
-        let Some(i) = self.list.iter().position(|(i, _)| *i == id) else {
-            return;
+    pub fn phase(&self, id: StashId) -> Option<Phase> {
+        self.get(id).map(|s| s.phase)
+    }
+
+    /// The other entries that may be the same device as `of`, with their ids.
+    fn related_to<'a>(
+        &'a self,
+        of: (&'a Server, &'a DeviceIdent),
+    ) -> impl Iterator<Item = (StashId, &'a Stash)> {
+        let related = move |s: &Stash| related(s.at(), of);
+        self.list
+            .iter()
+            .filter(move |(_, s)| related(s))
+            .map(|(i, s)| (*i, s))
+    }
+
+    /// Whether a restore still to come may be written over this device's lighting taken as `id`.
+    pub fn awaits_newer(&self, id: StashId, server: &Server, device: &DeviceIdent) -> bool {
+        self.related_to((server, device))
+            .any(|(i, s)| i > id && s.phase != Phase::Settled)
+    }
+
+    /// The related entries of a listed one, older (`true`) or newer.
+    pub fn relatives(&self, id: StashId, older: bool) -> Vec<StashId> {
+        let Some(own) = self.get(id) else {
+            return Vec::new();
         };
-        let (_, done) = self.list.remove(i);
-        for (_, newer) in &mut self.list[i..] {
-            if newer.device.ident == done.device.ident {
-                newer.aliases.push(done.saved.clone());
+        let ids = self.related_to(own.at()).map(|(i, _)| i);
+        ids.filter(|i| if older { *i < id } else { *i > id })
+            .collect()
+    }
+
+    /// How many related entries of a listed one are to be restored.
+    pub fn due_relatives(&self, id: StashId) -> usize {
+        self.get(id).map_or(0, |own| {
+            let related = self.related_to(own.at());
+            related.filter(|(_, s)| s.phase != Phase::Settled).count()
+        })
+    }
+
+    /// The device of the lighting taken as `id` is about to be written to: older related
+    /// entries that were restored have to be written again after it.
+    pub fn disturb(&mut self, id: StashId, server: &Server, device: &DeviceIdent) {
+        for (i, s) in &mut self.list {
+            if *i < id && s.phase == Phase::Settled && related(s.at(), (server, device)) {
+                s.phase = Phase::Disturbed;
             }
         }
     }
 
+    /// A restore of `id` starts: what disturbs it from now on counts anew.
+    pub fn begin(&mut self, id: StashId) {
+        if let Some((_, s)) = self.list.iter_mut().find(|(i, _)| *i == id) {
+            s.phase = Phase::Due;
+        }
+    }
+
+    /// The lighting of `id` is back on its device. Forgets every restored entry that no restore
+    /// still to come can be written over.
+    pub fn settle(&mut self, id: StashId) {
+        if let Some((_, s)) = self.list.iter_mut().find(|(i, _)| *i == id) {
+            s.phase = Phase::Settled;
+        }
+        let done: Vec<StashId> = self
+            .list
+            .iter()
+            .filter(|(i, s)| {
+                s.phase == Phase::Settled && !self.awaits_newer(*i, &s.server, &s.device.ident)
+            })
+            .map(|(i, _)| *i)
+            .collect();
+        self.list.retain(|(i, _)| !done.contains(i));
+    }
+
+    /// Those to be restored (again).
+    pub fn due(&self) -> Vec<StashId> {
+        self.ids_where(|p| p != Phase::Settled)
+    }
+
+    /// Those restored before, but disturbed since.
+    pub fn disturbed(&self) -> Vec<StashId> {
+        self.ids_where(|p| p == Phase::Disturbed)
+    }
+
     pub fn ids(&self) -> Vec<StashId> {
-        self.list.iter().map(|(id, _)| *id).collect()
+        self.ids_where(|_| true)
+    }
+
+    fn ids_where(&self, keep: impl Fn(Phase) -> bool) -> Vec<StashId> {
+        let kept = self.list.iter().filter(|(_, s)| keep(s.phase));
+        kept.map(|(id, _)| *id).collect()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -363,18 +474,22 @@ impl Stashes {
             .chain(&seen.others)
             .cloned()
             .collect();
-        let mut placed: Vec<usize> = Vec::new();
-        self.list.retain_mut(|(_, s)| {
+        let mut placed: Vec<(usize, StashId)> = Vec::new();
+        let mut merged: Vec<StashId> = Vec::new();
+        self.list.retain_mut(|(id, s)| {
             if !same_server(&s.server, server) {
                 return true;
             }
             let Some(index) = s.device.find(&devices) else {
                 return true;
             };
-            if placed.contains(&index) {
+            if let Some((_, older)) = placed.iter().find(|(i, _)| *i == index) {
+                if s.phase != Phase::Settled {
+                    merged.push(*older);
+                }
                 return false;
             }
-            placed.push(index);
+            placed.push((index, *id));
             if let Some(now) = Known::at(&devices, index) {
                 if now.ident != s.device.ident {
                     tracing::info!(
@@ -388,29 +503,43 @@ impl Stashes {
             }
             true
         });
+        for (id, s) in &mut self.list {
+            if merged.contains(id) && s.phase == Phase::Settled {
+                s.phase = Phase::Disturbed;
+            }
+        }
     }
 
-    /// The original lighting of a controller just taken over, which read `taken` from it: that
-    /// controller's own pending stash wins (the take-over follows a failure, so whatever the
-    /// device shows is no evidence of a user change). Another controller's stash is never
-    /// adopted. Returns the adopted stash's trace too: the device may still show those frames.
+    /// The original lighting of a controller just taken over as `id`, which read `taken` from it:
+    /// that controller's own pending stash wins (the take-over follows a failure, so whatever the
+    /// device shows is no evidence of a user change), and its age is kept. Another controller's
+    /// stash is never adopted; one under a host name that is not certainly this server's
+    /// ([`same_server`]) is another controller's.
     ///
-    /// The same controller under a host name that is not certainly this server's
-    /// ([`same_server`]) is another controller: a second machine can have the same keyboard on
-    /// the same node, and what it shows proves nothing (dark LEDs look like the app's frames).
-    /// Then `taken` is kept as that device's own, and both get restored.
+    /// A stash that is already back on the device ([`Phase::Settled`]) only gives its age: what
+    /// was read is the user's current lighting.
     pub fn adopt(
         &mut self,
+        id: StashId,
         server: &Server,
         device: &DeviceIdent,
         taken: Saved,
-    ) -> (Saved, Option<Trace>) {
-        match self.list.iter().position(|(_, s)| s.is_for(server, device)) {
-            Some(i) => {
-                let (_, s) = self.list.remove(i);
-                (s.saved, Some(s.trace))
-            }
-            None => (taken, None),
-        }
+    ) -> Adopted {
+        let own = self.list.iter().position(|(_, s)| s.is_for(server, device));
+        let (id, saved, trace) = match own.map(|i| self.list.remove(i)) {
+            Some((old, s)) if s.phase == Phase::Settled => (old, taken, None),
+            Some((old, s)) => (old, s.saved, Some(s.trace)),
+            None => (id, taken, None),
+        };
+        Adopted { id, saved, trace }
     }
+}
+
+/// What a take-over goes on with ([`Stashes::adopt`]).
+#[derive(Debug, PartialEq)]
+pub(super) struct Adopted {
+    pub id: StashId,
+    pub saved: Saved,
+    /// The frames of the session before, which the device may still show.
+    pub trace: Option<Trace>,
 }

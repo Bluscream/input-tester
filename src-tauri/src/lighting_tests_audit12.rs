@@ -106,9 +106,9 @@ async fn p1_another_machines_keyboard_does_not_get_the_stash() {
 /// since they might be one device).
 #[tokio::test(start_paused = true)]
 async fn same_keyboards_on_several_machines_all_get_their_own_back() {
-    for stuck in 0..=2usize {
-        let worlds: Vec<_> = (0..3).map(|_| World::new()).collect();
-        let names = ["pc-a", "pc-b", "pc-c"];
+    for stuck in 0..=4usize {
+        let worlds: Vec<_> = (0..5).map(|_| World::new()).collect();
+        let names = ["pc-a", "pc-b", "pc-c", "pc-d", "pc-e"];
         let mut before = Vec::new();
         for (i, w) in (0u8..).zip(&worlds) {
             lock(w).state.colors = vec![Color::new(10, 50 * i, 0); 3];
@@ -131,11 +131,12 @@ async fn same_keyboards_on_several_machines_all_get_their_own_back() {
         for (i, w) in worlds.iter().enumerate() {
             let mut w = lock(w);
             w.fail_connect = 0;
-            w.hang_set_leds = if i < stuck { 1_000 } else { 0 };
+            w.set_leds_delay = Duration::from_millis(50);
+            w.hang_set_leds = if i >= worlds.len() - stuck { 1_000 } else { 0 };
         }
         let took = quit(&tx).await;
         assert!(took <= END_BUDGET + Duration::from_millis(20), "{took:?}");
-        for (w, own) in worlds.iter().zip(&before).skip(stuck) {
+        for (w, own) in worlds.iter().zip(&before).take(worlds.len() - stuck) {
             assert_eq!(shows(w), *own, "{stuck} stuck");
         }
     }
@@ -211,6 +212,10 @@ impl Link for IndexLink {
             |_| DeviceIdent::default(),
             |world| lock(&world).ident.clone(),
         )
+    }
+
+    fn is_by_index(&self) -> bool {
+        true
     }
 
     fn led_names(&self) -> Vec<String> {
@@ -404,3 +409,6 @@ async fn p7_replug_and_another_host_name() {
     assert_eq!(during.0, "Direct", "the session was disturbed");
     assert_eq!(shows(&world), original_state());
 }
+
+#[path = "lighting_tests_audit13.rs"]
+mod audit13;

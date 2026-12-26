@@ -318,6 +318,10 @@ impl Link for FakeLink {
         lock(&self.0).ident.clone()
     }
 
+    fn is_by_index(&self) -> bool {
+        false
+    }
+
     fn led_names(&self) -> Vec<String> {
         vec!["A".into(), "B".into(), "C".into()]
     }
@@ -728,3 +732,5 @@ mod audit12;
 mod audit8;
 #[path = "lighting_tests_audit9.rs"]
 mod audit9;
+#[path = "lighting_tests_order.rs"]
+mod order;

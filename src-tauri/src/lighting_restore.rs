@@ -5,10 +5,10 @@ use anyhow::{Result, bail};
 use futures_util::future::join_all;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::time::Instant;
+use tokio::{sync::Notify, time::Instant};
 
 use super::stash::{
-    Saved, Stash, StashId, Stashes, Trace, already_restored, fit, user_switched_mode,
+    Phase, Saved, Stash, StashId, Stashes, Trace, already_restored, fit, user_switched_mode,
 };
 use super::{
     Connection, Connector, DeviceIdent, DeviceState, Driven, END_BUDGET, Link, Report,
@@ -41,31 +41,30 @@ pub(super) fn background_delay(n: usize) -> Duration {
         .unwrap_or(BACKGROUND_EVERY)
 }
 
-/// Puts the remembered lighting back over the live connection (if `restore`) and forgets it. On
-/// failure the remembered state is kept, so a retry can still restore it.
+/// Puts the remembered lighting back over the live connection and forgets it. On failure the
+/// remembered state is kept, so a retry can still restore it. Returns what the device was left
+/// with.
 ///
 /// This is the connection the app wrote its frames over; only here can a mode the user picked
 /// meanwhile be told apart from a restart ([`user_switched_mode`]), and then their choice is
 /// left in place.
-async fn end<L: Link>(
-    c: &mut Connection<L>,
-    restore: bool,
-    report: &impl Fn(Report),
-) -> Result<()> {
+async fn end<L: Link>(c: &mut Connection<L>) -> Result<Option<Saved>> {
     let Some(saved) = c.saved.clone() else {
-        return Ok(());
+        return Ok(None);
     };
-    if restore {
-        let state = read_checked(&mut c.link).await?;
-        if user_switched_mode(&saved, &c.trace, &state) {
-            tracing::info!(mode = %state.active, "the user picked another mode; leaving it");
-        } else {
-            write_back(&mut c.link, &saved, &c.trace, &state).await?;
+    let state = read_checked(&mut c.link).await?;
+    let left = if user_switched_mode(&saved, &c.trace, &state) {
+        tracing::info!(mode = %state.active, "the user picked another mode; leaving it");
+        Saved {
+            colors: state.colors,
+            mode: state.active,
         }
-    }
+    } else {
+        write_back(&mut c.link, &saved, &c.trace, &state).await?;
+        saved
+    };
     c.saved = None;
-    report_device(c, report);
-    Ok(())
+    Ok(Some(left))
 }
 
 /// Writes `saved` to a device that is in `state` now.
@@ -101,32 +100,50 @@ async fn write_back<L: Link>(
     Ok(())
 }
 
-/// [`end`] within [`STEP_TIMEOUT`]. When a restore fails, the connection is dropped (its stream
-/// may be out of sync) and its lighting becomes a pending stash, named in the error.
+/// Ends the live session: [`end`] (if `restore`) within [`STEP_TIMEOUT`]. When a restore fails,
+/// the connection is dropped (its stream may be out of sync) and its lighting becomes a pending
+/// stash, named in the error.
+///
+/// A lighting put back stays listed while a newer stash is pending that may be the same device's
+/// (`stash`, order of restores).
 pub(super) async fn end_live<L: Link>(
     conn: &mut Option<Connection<L>>,
     restore: bool,
     stashes: &mut Stashes,
     report: &impl Fn(Report),
 ) -> Result<(), (anyhow::Error, Option<StashId>)> {
-    let Some(c) = conn.as_mut() else {
-        return Ok(());
-    };
-    // A stuck connection must not eat the whole quit budget; `end` keeps the saved state
-    // until it succeeded, so a cut-off attempt can still be retried.
-    let ended = end(c, restore, report);
-    let Err(error) = bounded(STEP_TIMEOUT, "restoring the lighting", ended).await else {
+    let Some(c) = conn.as_mut().filter(|c| c.saved.is_some()) else {
         return Ok(());
     };
     if !restore {
-        return Err((error, None));
+        c.saved = None;
+        report_device(c, report);
+        return Ok(());
     }
-    let id = conn.take().and_then(|c| {
-        let server = c.server();
-        c.saved
-            .map(|saved| stashes.put(Stash::new(server, c.device, saved, c.trace)))
-    });
-    Err((error, id))
+    // A stuck connection must not eat the whole quit budget; `end` keeps the saved state
+    // until it succeeded, so a cut-off attempt can still be retried.
+    match bounded(STEP_TIMEOUT, "restoring the lighting", end(c)).await {
+        Ok(left) => {
+            let server = c.server();
+            if let Some(left) = left
+                && stashes.awaits_newer(c.id, &server, &c.device.ident)
+            {
+                let trace = std::mem::take(&mut c.trace);
+                let id = stashes.put(c.id, Stash::new(server, c.device.clone(), left, trace));
+                stashes.settle(id);
+            }
+            report_device(c, report);
+            Ok(())
+        }
+        Err(error) => {
+            let id = conn.take().and_then(|c| {
+                let server = c.server();
+                c.saved
+                    .map(|saved| stashes.put(c.id, Stash::new(server, c.device, saved, c.trace)))
+            });
+            Err((error, id))
+        }
+    }
 }
 
 /// [`end_live`], and when that fails, one more try over a fresh connection.
@@ -144,7 +161,7 @@ pub(super) async fn end_with_retry<C: Connector>(
         return Err(first);
     };
     tracing::warn!("restoring lighting failed: {first:#}; retrying over a new connection");
-    restore_ids(connector, stashes, &[id], None)
+    restore_ids(connector, stashes, vec![id], None)
         .await
         .map_err(|e| e.context(format!("{first:#}; then restoring over a new connection")))
 }
@@ -155,20 +172,30 @@ struct Shared<'a> {
     stashes: Mutex<&'a mut Stashes>,
     /// One turn per controller identity, see [`Self::turn`].
     turns: Mutex<Vec<(DeviceIdent, Arc<Turn>)>>,
+    /// Quit only: the stashes whose restores may still write.
+    active: Mutex<Vec<StashId>>,
+    /// Something above changed.
+    changed: Notify,
 }
 
 type Turn = tokio::sync::Mutex<()>;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 impl<'a> Shared<'a> {
     fn new(stashes: &'a mut Stashes) -> Self {
         Self {
             stashes: Mutex::new(stashes),
             turns: Mutex::default(),
+            active: Mutex::default(),
+            changed: Notify::new(),
         }
     }
 
     fn stashes(&self) -> MutexGuard<'_, &'a mut Stashes> {
-        self.stashes.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.stashes)
     }
 
     /// Held while reading and writing a controller with this identity. Two stashes can belong
@@ -176,7 +203,7 @@ impl<'a> Shared<'a> {
     /// write colours just after the other switched back to an effect mode. Connecting needs no
     /// turn, so a server that is gone holds nothing up.
     fn turn(&self, device: &DeviceIdent) -> Arc<Turn> {
-        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut turns = lock(&self.turns);
         if let Some((_, turn)) = turns.iter().find(|(d, _)| d == device) {
             return Arc::clone(turn);
         }
@@ -184,65 +211,94 @@ impl<'a> Shared<'a> {
         turns.push((device.clone(), Arc::clone(&turn)));
         turn
     }
+
+    /// Whether a newer restore that may be the same device's can still write.
+    fn may_be_disturbed(&self, id: StashId) -> bool {
+        let newer = self.stashes().relatives(id, false);
+        let active = lock(&self.active);
+        newer.iter().any(|i| active.contains(i))
+    }
+
+    fn finished(&self, id: StashId) {
+        lock(&self.active).retain(|i| *i != id);
+        self.changed.notify_waiters();
+    }
+}
+
+/// How long one restore may keep its turn when `due` ones (itself included) may want it: with
+/// more than two, stuck ones must leave the rest a chance within the quit's budget. (This also
+/// bounds how long a restore waits for its turn.)
+fn turn_limit(due: usize) -> Duration {
+    let share = STEP_TIMEOUT * 2 / u32::try_from(due.max(2)).unwrap_or(u32::MAX);
+    share.max(Duration::from_millis(500))
 }
 
 /// Restores one stash over a fresh connection: connecting, and then reading and writing the
-/// device, each within [`STEP_TIMEOUT`]. On success it
-/// is removed; on failure (or cancellation at any await) it is kept, never moved out before it
-/// was restored. So it is, untouched, if it turns out to belong to the device being `driven`
-/// (that session's own restore comes first, then this one).
+/// device, each within [`STEP_TIMEOUT`] and not past `until`. It is kept on failure or
+/// cancellation at any await, and, untouched, if it turns out to belong to the device being
+/// `driven` (that session's own restore comes first, then this one).
 async fn restore_one<C: Connector>(
     connector: &C,
     shared: &Shared<'_>,
     id: StashId,
     driven: Driven<'_>,
+    until: Option<Instant>,
 ) -> Result<()> {
-    let Some(stash) = shared.stashes().get(id).cloned() else {
-        return Ok(());
+    let within = |limit: Duration| {
+        until.map_or(limit, |t| {
+            limit.min(t.saturating_duration_since(Instant::now()))
+        })
+    };
+    let stash = {
+        let mut stashes = shared.stashes();
+        let Some(stash) = stashes.get(id).cloned() else {
+            return Ok(());
+        };
+        stashes.begin(id);
+        stash
     };
     let target: Target = (stash.server.0.clone(), stash.server.1, None);
     let connecting = connector.connect(&target, Some(&stash.device));
     let what = "reconnecting to restore the lighting";
-    let (mut link, _) = bounded(STEP_TIMEOUT, what, connecting).await?;
+    let (mut link, _) = bounded(within(STEP_TIMEOUT), what, connecting).await?;
     // Compared without the server: it may be the same one under another name.
     if driven == Some(&link.known().ident) {
         tracing::info!("pending lighting may be the driven device's; keeping it for later");
         return Ok(());
     }
-    {
-        let mut stashes = shared.stashes();
-        stashes.follow(&stash.server, link.known());
-        if stashes.get(id).is_none() {
-            return Ok(()); // The same controller has an older one.
-        }
-    }
+    shared.stashes().follow(&stash.server, link.known());
     let turn = shared.turn(&link.known().ident);
     let _held = turn.lock().await;
-    // Again: while waiting, the same device's older lighting may have been restored.
     let Some(stash) = shared.stashes().get(id).cloned() else {
-        return Ok(());
+        return Ok(()); // The same controller has an older one.
+    };
+    let limit = turn_limit(1 + shared.stashes().due_relatives(id));
+    let before_write = || {
+        let device = &stash.device.ident;
+        shared.stashes().disturb(id, &stash.server, device);
+        shared.changed.notify_waiters();
     };
     let what = "restoring the lighting over a new connection";
-    bounded(STEP_TIMEOUT, what, put_back(&mut link, &stash)).await?;
-    shared.stashes().restored(id);
+    let writing = put_back(&mut link, &stash, before_write);
+    bounded(within(limit), what, writing).await?;
+    shared.stashes().settle(id);
+    shared.changed.notify_waiters();
     Ok(())
 }
 
-/// Puts a stash back on its device, unless that already shows it.
-async fn put_back<L: Link>(link: &mut L, stash: &Stash) -> Result<()> {
+/// Puts a stash back on its device, unless that already shows it. `before_write` runs just
+/// before the device is changed.
+async fn put_back<L: Link>(link: &mut L, stash: &Stash, before_write: impl FnOnce()) -> Result<()> {
     let Stash { saved, trace, .. } = stash;
     let now = read_checked(link).await?;
     if already_restored(saved, trace, &now) {
         tracing::info!("the device already shows its own lighting");
         return Ok(());
     }
-    if stash.is_settled(&now) {
-        tracing::info!("the device got its own lighting back under another host name");
-        return Ok(());
-    }
     if now.colors.is_empty() && !saved.colors.is_empty() && now.active == saved.mode {
         bail!("{} lists no LEDs yet", link.name());
     }
+    before_write();
     write_back(link, saved, trace, &now).await?;
     if now.colors.is_empty() && !saved.colors.is_empty() {
         bail!(
@@ -260,23 +316,32 @@ pub(super) async fn restore_pending<C: Connector>(
     stashes: &mut Stashes,
     driven: Driven<'_>,
 ) -> Result<()> {
-    let ids = stashes.ids();
-    restore_ids(connector, stashes, &ids, driven).await
+    let ids = stashes.due();
+    restore_ids(connector, stashes, ids, driven).await
 }
 
 /// One attempt at the stashes `ids` (those still pending), all at once so a stuck one does not
-/// hold up the others; the first error if any.
+/// hold up the others; the first error if any. Then once more for older ones whose device that
+/// disturbed: each round only disturbs entries older than its own, so this ends.
 pub(super) async fn restore_ids<C: Connector>(
     connector: &C,
     stashes: &mut Stashes,
-    ids: &[StashId],
+    mut ids: Vec<StashId>,
     driven: Driven<'_>,
 ) -> Result<()> {
     let shared = Shared::new(stashes);
-    let attempts = ids
-        .iter()
-        .map(|id| logged(restore_one(connector, &shared, *id, driven)));
-    join_all(attempts).await.into_iter().collect()
+    let mut result = Ok(());
+    while !ids.is_empty() {
+        // Newest first: then the oldest is usually written last at once.
+        let attempts = ids
+            .iter()
+            .rev()
+            .map(|id| logged(restore_one(connector, &shared, *id, driven, None)));
+        let round = join_all(attempts).await.into_iter().collect();
+        result = result.and(round);
+        ids = shared.stashes().disturbed();
+    }
+    result
 }
 
 async fn logged(attempt: impl Future<Output = Result<()>>) -> Result<()> {
@@ -288,11 +353,6 @@ async fn logged(attempt: impl Future<Output = Result<()>>) -> Result<()> {
 /// Tries the pending stashes at once, then again and again until all are restored or the quit's
 /// budget (from `started`) cannot fit another attempt. Each stash has its own schedule, so ones
 /// that are stuck cost the others nothing. The first error if any is left.
-///
-/// Further attempts are planned [`RETRY_FIRST`] in and then every [`RETRY_GAP`], each starting
-/// at its point or when the previous one ended, whichever is later; the last starts no later
-/// than the deadline minus [`MIN_ATTEMPT`]. So a server that comes back at any time until then
-/// is reached, and the worker still replies within [`END_BUDGET`] (the caller bounds it).
 pub(super) async fn quit_retries<C: Connector>(
     connector: &C,
     stashes: &mut Stashes,
@@ -300,18 +360,57 @@ pub(super) async fn quit_retries<C: Connector>(
 ) -> Result<()> {
     let ids = stashes.ids();
     let shared = Shared::new(stashes);
-    let last_start = started + END_BUDGET - MIN_ATTEMPT;
-    let attempts = ids.into_iter().map(async |id| {
-        let mut point = started + RETRY_FIRST;
-        loop {
-            let result = logged(restore_one(connector, &shared, id, None)).await;
+    lock(&shared.active).clone_from(&ids);
+    // Newest first, as in `restore_ids`.
+    let attempts = ids.into_iter().rev().map(async |id| {
+        let result = quit_one(connector, &shared, id, started).await;
+        shared.finished(id);
+        result
+    });
+    join_all(attempts).await.into_iter().collect()
+}
+
+/// The quit's restores of one stash.
+///
+/// Further attempts are planned [`RETRY_FIRST`] in and then every [`RETRY_GAP`], each starting
+/// at its point or when the previous one ended, whichever is later; the last starts no later
+/// than the deadline minus [`MIN_ATTEMPT`]. So a server that comes back at any time until then
+/// is reached, and the worker still replies within [`END_BUDGET`] (the caller bounds it).
+///
+/// Once restored, it waits as long as a newer one may still be written to the same device, and
+/// is then restored again. To leave time for that, a stash with older relatives has a deadline
+/// [`MIN_ATTEMPT`] earlier.
+async fn quit_one<C: Connector>(
+    connector: &C,
+    shared: &Shared<'_>,
+    id: StashId,
+    started: Instant,
+) -> Result<()> {
+    let mut point = started + RETRY_FIRST;
+    loop {
+        // Before looking, so no change is missed.
+        let changed = shared.changed.notified();
+        let phase = shared.stashes().phase(id);
+        match phase {
+            Some(Phase::Settled) if shared.may_be_disturbed(id) => {
+                changed.await;
+                continue;
+            }
+            None | Some(Phase::Settled) => return Ok(()),
+            Some(Phase::Due | Phase::Disturbed) => {}
+        }
+        let mut deadline = started + END_BUDGET;
+        if !shared.stashes().relatives(id, true).is_empty() {
+            deadline -= MIN_ATTEMPT;
+        }
+        let attempt = restore_one(connector, shared, id, None, Some(deadline));
+        if let Err(e) = logged(attempt).await {
             let at = point.max(Instant::now());
-            if result.is_ok() || at > last_start {
-                return result;
+            if at > deadline - MIN_ATTEMPT {
+                return Err(e);
             }
             tokio::time::sleep_until(at).await;
             point += RETRY_GAP;
         }
-    });
-    join_all(attempts).await.into_iter().collect()
+    }
 }

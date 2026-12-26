@@ -153,6 +153,10 @@ Set `RUST_LOG=debug` for more detail.
 > On Linux, SIGTERM, SIGINT and SIGHUP quit like closing the window: the keyboard's own
 > lighting is restored first.
 >
+> OpenRGB servers older than SDK protocol 6 address devices by their place in the list. There the
+> app checks which device answers before every colour frame; only a device rescan in the moment
+> between that answer and the frame can still send one frame to another device.
+>
 > Known limitation on Windows: when the session ends (log off, shut down) with the app still
 > open, the keyboard keeps the app's colours; Windows does not give a GUI app a shutdown
 > signal the app handles yet. Close the app first, or reapply the lighting in OpenRGB.

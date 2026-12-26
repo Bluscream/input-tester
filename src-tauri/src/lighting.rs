@@ -19,7 +19,7 @@ mod restore;
 #[path = "lighting_stash.rs"]
 mod stash;
 
-use stash::{DeviceIdent, Known, Saved, Server, Stash, Stashes, Trace};
+use stash::{DeviceIdent, Known, Saved, Server, Stash, StashId, Stashes, Trace};
 #[cfg(test)]
 #[path = "lighting_tests.rs"]
 mod tests;
@@ -147,6 +147,9 @@ trait Link: Send {
     /// address controllers by their place in the list, so after a rescan it can be another one
     /// than [`Self::known`].
     fn answered_as(&self) -> DeviceIdent;
+    /// Whether the server addresses controllers by their place in the list (see
+    /// [`Self::answered_as`]), so that a write can reach another one after a rescan.
+    fn is_by_index(&self) -> bool;
     fn led_names(&self) -> Vec<String>;
     /// Re-reads the device's modes, active mode and colours.
     fn read_state(&mut self) -> impl Future<Output = Result<DeviceState>> + Send;
@@ -249,6 +252,8 @@ pub enum Report {
 struct Connection<L> {
     link: L,
     saved: Option<Saved>,
+    /// Which lighting `saved` is, and how old (see `stash`, order of restores).
+    id: StashId,
     /// Host, port and device name it was made with.
     target: Target,
     /// The controller it drives, for a restore over a fresh connection.
@@ -509,7 +514,7 @@ async fn attempt<C: Connector>(
     if let Some(c) = conn.take() {
         let server = c.server();
         if let Some(saved) = c.saved {
-            stashes.put(Stash::new(server, c.device, saved, c.trace));
+            stashes.put(c.id, Stash::new(server, c.device, saved, c.trace));
         }
     }
     let delay = BACKOFF[failures.min(BACKOFF.len() - 1)];
@@ -560,10 +565,10 @@ async fn handle<C: Connector>(
         Command::Disconnect => {
             // Other controllers' pending stashes get a try too; this device's own, if its
             // restore fails now, is retried later while the app runs (see `Background`).
-            let others = stashes.ids();
+            let others = stashes.due();
             let mut result = restore::end_with_retry(connector, conn, true, stashes, report).await;
             *conn = None;
-            let rest = restore::restore_ids(connector, stashes, &others, None).await;
+            let rest = restore::restore_ids(connector, stashes, others, None).await;
             if result.is_ok() {
                 result = rest;
             }
@@ -574,6 +579,11 @@ async fn handle<C: Connector>(
         // its live mode for the session, and a mode switched from outside mid-session is not
         // supported (reading the state for every frame would halve the frame rate). Such a
         // switch is still noticed at quit on the live connection (`user_switched_mode`).
+        //
+        // Servers before SDK protocol 6 address controllers by list position, and openrgb2 does
+        // not pass on their "device list changed" notice. There each frame is preceded by a check
+        // of who answers, so after a rescan no other device is painted. What remains is a rescan
+        // in the moment between that answer and the write.
         Command::Apply(colors) => {
             if let Some(c) = conn.as_mut().filter(|c| c.saved.is_some()) {
                 let colors: Vec<Color> = colors
@@ -581,7 +591,13 @@ async fn handle<C: Connector>(
                     .map(|c| Color::new(c.r, c.g, c.b))
                     .collect();
                 c.trace.wrote(&colors);
-                bounded(STEP_TIMEOUT, "setting LED colours", c.link.set_leds(colors)).await?;
+                let write = async {
+                    if c.link.is_by_index() {
+                        read_checked(&mut c.link).await?;
+                    }
+                    c.link.set_leds(colors).await
+                };
+                bounded(STEP_TIMEOUT, "setting LED colours", write).await?;
             }
         }
         Command::End { restore, done } => {
@@ -645,22 +661,26 @@ async fn connect_device<C: Connector>(
     // In `conn` before the take-over, so a take-over cut off mid-way (or failing) still leaves
     // its saved state for `attempt` to stash.
     let device = link.known().clone();
+    let id = stashes.new_id();
     let c = conn.insert(Connection {
         link,
         saved: None,
+        id,
         target,
         device,
         trace: Trace::default(),
     });
     // First, so what this take-over saves never becomes a second stash of a re-plugged device.
     stashes.follow(&c.server(), &c.device);
+    // Lighting put back earlier under another host name may be this device's: due again.
+    stashes.disturb(c.id, &c.server(), &c.device.ident);
     bounded(CONNECT_TIMEOUT, "taking over the device", take_over(c)).await?;
     report_device(c, report);
     if let Some(taken) = c.saved.take() {
-        let (saved, inherited) = stashes.adopt(&c.server(), &c.device.ident, taken);
-        c.saved = Some(saved);
-        // The frames the app wrote before the reconnect are what the device may still show.
-        if let Some(old) = inherited {
+        let adopted = stashes.adopt(c.id, &c.server(), &c.device.ident, taken);
+        c.saved = Some(adopted.saved);
+        c.id = adopted.id;
+        if let Some(old) = adopted.trace {
             c.trace.inherit(&old);
         }
     }

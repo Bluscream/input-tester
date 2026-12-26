@@ -27,6 +27,7 @@ pub(super) struct SdkLink {
     _client: OpenRgbClient,
     controller: Controller,
     known: Known,
+    by_index: bool,
 }
 
 impl From<&ModeData> for ModeInfo {
@@ -63,6 +64,10 @@ impl Link for SdkLink {
 
     fn answered_as(&self) -> DeviceIdent {
         ident_of(&self.controller)
+    }
+
+    fn is_by_index(&self) -> bool {
+        self.by_index
     }
 
     fn led_names(&self) -> Vec<String> {
@@ -139,6 +144,8 @@ impl Connector for Sdk {
             .set_name(CLIENT_NAME)
             .await
             .context("setting client name")?;
+        // From 6 on, controllers have ids of their own.
+        let by_index = client.get_protocol_version() < 6;
         let controllers = client
             .get_all_controllers()
             .await
@@ -194,6 +201,7 @@ impl Connector for Sdk {
                 _client: client,
                 controller,
                 known,
+                by_index,
             },
             names,
         ))
