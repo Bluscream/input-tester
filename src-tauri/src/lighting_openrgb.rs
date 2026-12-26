@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow};
 use input_tester_core::device::usb_ids;
 use openrgb2::{Color, ColorMode, Controller, DeviceType, ModeData, ModeFlag, OpenRgbClient};
 
-use super::stash::pick;
+use super::stash::Known;
 use super::{Connector, DeviceIdent, DeviceState, Link, ModeInfo, Names, Target, Unreachable};
 
 const CLIENT_NAME: &str = "input-tester";
@@ -26,6 +26,7 @@ pub(super) struct SdkLink {
     // Kept alive: the controller talks through the client's protocol handle.
     _client: OpenRgbClient,
     controller: Controller,
+    known: Known,
 }
 
 impl From<&ModeData> for ModeInfo {
@@ -48,12 +49,8 @@ impl Link for SdkLink {
         self.controller.name().to_owned()
     }
 
-    fn ident(&self) -> DeviceIdent {
-        DeviceIdent {
-            name: self.controller.name().to_owned(),
-            location: self.controller.location().to_owned(),
-            serial: self.controller.serial().to_owned(),
-        }
+    fn known(&self) -> &Known {
+        &self.known
     }
 
     fn led_names(&self) -> Vec<String> {
@@ -111,11 +108,7 @@ impl Link for SdkLink {
 impl Connector for Sdk {
     type Link = SdkLink;
 
-    async fn connect(
-        &self,
-        target: &Target,
-        exact: Option<&DeviceIdent>,
-    ) -> Result<(SdkLink, Names)> {
+    async fn connect(&self, target: &Target, exact: Option<&Known>) -> Result<(SdkLink, Names)> {
         let (host, port, device) = target;
         let (host, port, device) = (host.as_str(), *port, device.as_deref());
         let mut client = match OpenRgbClient::connect_to((host, port), PROTOCOL_VERSION).await {
@@ -155,25 +148,23 @@ impl Connector for Sdk {
                 names.push((vid, pid, c.name().to_owned()));
             }
         }
+        let idents: Vec<DeviceIdent> = controllers
+            .iter()
+            .map(|c| DeviceIdent {
+                name: c.name().to_owned(),
+                location: c.location().to_owned(),
+                serial: c.serial().to_owned(),
+            })
+            .collect();
         let index = match (exact, device) {
             // The stashed controller, also after a re-plug moved it to another location.
-            (Some(id), _) => {
-                let idents: Vec<DeviceIdent> = controllers
-                    .iter()
-                    .map(|c| DeviceIdent {
-                        name: c.name().to_owned(),
-                        location: c.location().to_owned(),
-                        serial: c.serial().to_owned(),
-                    })
-                    .collect();
-                pick(&idents, id).ok_or_else(|| {
-                    anyhow!(
-                        "The OpenRGB device {:?} at {:?} is gone.",
-                        id.name,
-                        id.location
-                    )
-                })?
-            }
+            (Some(want), _) => want.find(&idents).ok_or_else(|| {
+                anyhow!(
+                    "The OpenRGB device {:?} at {:?} is gone, or cannot be told from its twin.",
+                    want.ident.name,
+                    want.ident.location
+                )
+            })?,
             (None, Some(name)) => controllers
                 .iter()
                 .position(|c| c.name() == name)
@@ -183,6 +174,7 @@ impl Connector for Sdk {
                 .position(|c| c.device_type() == DeviceType::Keyboard)
                 .ok_or_else(|| anyhow!("OpenRGB reports no keyboard."))?,
         };
+        let known = Known::at(&idents, index).ok_or_else(|| anyhow!("the device list changed"))?;
         let controller = controllers
             .into_iter()
             .nth(index)
@@ -196,6 +188,7 @@ impl Connector for Sdk {
             SdkLink {
                 _client: client,
                 controller,
+                known,
             },
             names,
         ))

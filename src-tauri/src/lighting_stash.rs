@@ -7,7 +7,8 @@
 //!
 //! Every stash belongs to one controller (server plus [`DeviceIdent`]); several can be pending
 //! at once (the user switched devices or servers while `OpenRGB` was down). Each is restored on
-//! its own controller only, never adopted by or written to another.
+//! its own controller only, never adopted by or written to another; when it cannot be told
+//! which of two twins is the right one, it stays pending ([`Known::find`]).
 
 use std::collections::{HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -35,22 +36,85 @@ pub(super) struct DeviceIdent {
 /// Host and port of an `OpenRGB` server.
 pub(super) type Server = (String, u16);
 
-/// Which of `devices` is `want`: the exact controller, else (it was re-plugged and its
-/// location changed) the only one with its name and serial, else the only one with its name.
-/// `None` when there is no such controller, or the fallback would be ambiguous.
-pub(super) fn pick(devices: &[DeviceIdent], want: &DeviceIdent) -> Option<usize> {
-    let unique = |same: &dyn Fn(&DeviceIdent) -> bool| {
-        let mut hits = devices.iter().enumerate().filter(|(_, d)| same(d));
-        match (hits.next(), hits.next()) {
+/// Whether two addresses are certainly the same server: equal, or both this machine
+/// (`localhost`, `127.0.0.1`, `::1`) on the same port. Other spellings (a host name and its
+/// address) are not resolved, so they count as different.
+pub(super) fn same_server(a: &Server, b: &Server) -> bool {
+    use crate::hidraw::is_local_host;
+    a.1 == b.1 && (a.0.eq_ignore_ascii_case(&b.0) || (is_local_host(&a.0) && is_local_host(&b.0)))
+}
+
+/// A controller, and what else its server listed when it was last seen there: that tells a
+/// re-plugged controller (its location is new) from an identical twin (which was there too).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Known {
+    pub ident: DeviceIdent,
+    pub others: Vec<DeviceIdent>,
+}
+
+impl Known {
+    /// Entry `index` of a server's device list.
+    pub fn at(devices: &[DeviceIdent], index: usize) -> Option<Self> {
+        let ident = devices.get(index)?.clone();
+        let others = devices.iter().enumerate();
+        let others = others.filter(|(i, _)| *i != index);
+        Some(Self {
+            ident,
+            others: others.map(|(_, d)| d.clone()).collect(),
+        })
+    }
+
+    /// Which of `devices` this controller is now: the exact one, else (it was re-plugged and
+    /// its location changed) the only newcomer that can be it. `None` if it is gone, or if
+    /// that cannot be told.
+    ///
+    /// A newcomer was not listed next to it before, has its name, and no other serial (an
+    /// empty serial says nothing). When a twin from back then is gone from its place as well,
+    /// the newcomer may just as well be that twin: ambiguous, unless its serial decides.
+    ///
+    /// Known limit: a twin that was first plugged in after the last look at the device list,
+    /// or that got the very location this controller had, is taken for it. The device list
+    /// has nothing to tell them apart by.
+    pub fn find(&self, devices: &[DeviceIdent]) -> Option<usize> {
+        let exact = devices.iter().position(|d| *d == self.ident);
+        exact.or_else(|| {
+            let same_serial =
+                |d: &DeviceIdent| !d.serial.is_empty() && d.serial == self.ident.serial;
+            self.newcomer(devices, &|d| same_serial(d))
+                .or_else(|| self.newcomer(devices, &|_| true))
+        })
+    }
+
+    /// The only device that is new since the last look, may be this one and satisfies `also`.
+    fn newcomer(
+        &self,
+        devices: &[DeviceIdent],
+        also: &dyn Fn(&DeviceIdent) -> bool,
+    ) -> Option<usize> {
+        let may_be = |d: &DeviceIdent| self.may_be(d) && also(d);
+        if self
+            .others
+            .iter()
+            .any(|d| may_be(d) && !devices.contains(d))
+        {
+            return None;
+        }
+        let mut hits = devices.iter().enumerate();
+        let mut next = || {
+            hits.by_ref()
+                .find(|(_, d)| may_be(d) && !self.others.contains(d))
+        };
+        match (next(), next()) {
             (Some((i, _)), None) => Some(i),
             _ => None,
         }
-    };
-    devices
-        .iter()
-        .position(|d| d == want)
-        .or_else(|| unique(&|d| d.name == want.name && d.serial == want.serial))
-        .or_else(|| unique(&|d| d.name == want.name))
+    }
+
+    /// Same name, and no serials that say otherwise.
+    fn may_be(&self, d: &DeviceIdent) -> bool {
+        let (a, b) = (&self.ident.serial, &d.serial);
+        d.name == self.ident.name && (a == b || a.is_empty() || b.is_empty())
+    }
 }
 
 /// What the app itself put on a device in this session (kept across reconnects): its live
@@ -118,7 +182,7 @@ impl Trace {
         self.frames.iter()
     }
 
-    fn shows_a_frame(&self, colors: &[Color]) -> bool {
+    pub fn shows_a_frame(&self, colors: &[Color]) -> bool {
         self.frames.iter().any(|f| close(f, colors))
     }
 }
@@ -176,64 +240,141 @@ pub(super) fn user_switched_mode(saved: &Saved, trace: &Trace, now: &DeviceState
     trace.shows_a_frame(colors) || close(&saved.colors, colors)
 }
 
+/// Whether a device in this state already shows its own lighting, so a restore is not needed
+/// (an earlier attempt's slow write landed after that attempt timed out).
+///
+/// A buffer merely within the tolerance of the original is not enough where the app may have
+/// put it there: in the live mode, or when it is also one of the app's frames (the original is
+/// dim and the app wrote black). Restoring once more is harmless, dropping the stash is not.
+pub(super) fn already_restored(saved: &Saved, trace: &Trace, now: &DeviceState) -> bool {
+    let want = fit(&saved.colors, &now.colors);
+    now.active == saved.mode
+        && (want == now.colors
+            || (now.active != trace.live_mode
+                && close(&want, &now.colors)
+                && !trace.shows_a_frame(&now.colors)))
+}
+
 /// A device's own lighting that is not restored yet, kept while there is no connection to
 /// restore it through (after an error, during the reconnect backoff).
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Stash {
     pub server: Server,
     /// The controller it belongs to: restores go there, never to a re-resolved "first keyboard".
-    pub device: DeviceIdent,
+    pub device: Known,
     pub saved: Saved,
     pub trace: Trace,
 }
 
-/// Which controller a stash belongs to.
-pub(super) type StashKey = (Server, DeviceIdent);
-
 impl Stash {
-    pub fn key(&self) -> StashKey {
-        (self.server.clone(), self.device.clone())
+    /// Whether it belongs to this controller of this server.
+    fn is_for(&self, server: &Server, device: &DeviceIdent) -> bool {
+        self.device.ident == *device && same_server(&self.server, server)
     }
 }
 
-/// The pending stashes, one per controller.
+/// Names one pending stash for as long as it is pending (its device's location may change).
+pub(super) type StashId = u64;
+
+/// The pending stashes, one per controller, oldest first.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct Stashes(Vec<Stash>);
+pub(super) struct Stashes {
+    list: Vec<(StashId, Stash)>,
+    next: StashId,
+}
 
 impl Stashes {
     /// Adds a stash unless its controller has one already: that older one is the device's real
-    /// original (a take-over after a failed restore reads the app's own colours).
-    pub fn put(&mut self, stash: Stash) {
-        if self.0.iter().all(|s| s.key() != stash.key()) {
-            self.0.push(stash);
+    /// original (a take-over after a failed restore reads the app's own colours). Returns the
+    /// id of the one that is pending now.
+    pub fn put(&mut self, stash: Stash) -> StashId {
+        let same = |s: &Stash| s.is_for(&stash.server, &stash.device.ident);
+        if let Some((id, _)) = self.list.iter().find(|(_, s)| same(s)) {
+            return *id;
         }
+        let id = self.next;
+        self.next += 1;
+        self.list.push((id, stash));
+        id
     }
 
-    pub fn get(&self, key: &StashKey) -> Option<&Stash> {
-        self.0.iter().find(|s| &s.key() == key)
+    pub fn get(&self, id: StashId) -> Option<&Stash> {
+        self.list.iter().find(|(i, _)| *i == id).map(|(_, s)| s)
     }
 
-    pub fn remove(&mut self, key: &StashKey) -> Option<Stash> {
-        let i = self.0.iter().position(|s| &s.key() == key)?;
-        Some(self.0.remove(i))
+    pub fn remove(&mut self, id: StashId) {
+        self.list.retain(|(i, _)| *i != id);
     }
 
-    pub fn keys(&self) -> Vec<StashKey> {
-        self.0.iter().map(Stash::key).collect()
+    pub fn ids(&self) -> Vec<StashId> {
+        self.list.iter().map(|(id, _)| *id).collect()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.list.is_empty()
     }
-}
 
-/// The original lighting of a controller just taken over, which read `taken` from it: that
-/// controller's own pending stash wins (the take-over follows a failure, so whatever the device
-/// shows is no evidence of a user change). Another controller's stash is never adopted. Returns
-/// the adopted stash's trace too: the device may still show those frames.
-pub(super) fn adopt(stashes: &mut Stashes, key: &StashKey, taken: Saved) -> (Saved, Option<Trace>) {
-    match stashes.remove(key) {
-        Some(s) => (s.saved, Some(s.trace)),
-        None => (taken, None),
+    /// Learns from a fresh device list of `server` (any entry of it, as `seen`): stashes of
+    /// controllers that were re-plugged follow them to their new location. Should two stashes
+    /// turn out to belong to one controller, the older one is its real original.
+    pub fn follow(&mut self, server: &Server, seen: &Known) {
+        let devices: Vec<DeviceIdent> = std::iter::once(&seen.ident)
+            .chain(&seen.others)
+            .cloned()
+            .collect();
+        let mut placed: Vec<usize> = Vec::new();
+        self.list.retain_mut(|(_, s)| {
+            if !same_server(&s.server, server) {
+                return true;
+            }
+            let Some(index) = s.device.find(&devices) else {
+                return true;
+            };
+            if placed.contains(&index) {
+                return false;
+            }
+            placed.push(index);
+            if let Some(now) = Known::at(&devices, index) {
+                if now.ident != s.device.ident {
+                    tracing::info!(
+                        device = %now.ident.name,
+                        from = %s.device.ident.location,
+                        to = %now.ident.location,
+                        "a device with pending lighting was re-plugged"
+                    );
+                }
+                s.device = now;
+            }
+            true
+        });
+    }
+
+    /// The original lighting of a controller just taken over, which read `taken` from it: that
+    /// controller's own pending stash wins (the take-over follows a failure, so whatever the
+    /// device shows is no evidence of a user change). Another controller's stash is never
+    /// adopted. Returns the adopted stash's trace too: the device may still show those frames.
+    ///
+    /// The same controller on what may be another server (a host name instead of its address)
+    /// counts as well if it shows what the app wrote there: then `taken` is no original. That
+    /// stash stays pending, in case it is another machine after all.
+    pub fn adopt(
+        &mut self,
+        server: &Server,
+        device: &DeviceIdent,
+        taken: Saved,
+    ) -> (Saved, Option<Trace>) {
+        if let Some(i) = self.list.iter().position(|(_, s)| s.is_for(server, device)) {
+            let (_, s) = self.list.remove(i);
+            return (s.saved, Some(s.trace));
+        }
+        let app_state = |t: &Trace| taken.mode == t.live_mode && t.shows_a_frame(&taken.colors);
+        let alias = self.list.iter().map(|(_, s)| s);
+        match alias
+            .into_iter()
+            .find(|s| s.device.ident == *device && app_state(&s.trace))
+        {
+            Some(s) => (s.saved.clone(), Some(s.trace.clone())),
+            None => (taken, None),
+        }
     }
 }

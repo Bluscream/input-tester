@@ -1827,6 +1827,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dep-install",
+ "futures-util",
  "input-tester-capture",
  "input-tester-core",
  "openrgb2",

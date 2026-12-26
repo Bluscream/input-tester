@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::stash::{TRACE_FRAMES, fit, pick, user_switched_mode};
+use super::stash::{TRACE_FRAMES, already_restored, fit, same_server, user_switched_mode};
 use super::*;
 
 fn mode(name: &str, per_led: bool, auto_save: bool) -> ModeInfo {
@@ -48,7 +48,10 @@ fn ident(name: &str, location: &str) -> DeviceIdent {
 fn stash_of(device: &str, mode: &str) -> Stash {
     Stash {
         server: ("127.0.0.1".to_owned(), 6742),
-        device: ident(device, "HID: /dev/hidraw1"),
+        device: Known {
+            ident: ident(device, "HID: /dev/hidraw1"),
+            others: Vec::new(),
+        },
         saved: saved(mode),
         trace: trace(),
     }
@@ -165,69 +168,6 @@ fn target(device: &str) -> Target {
 }
 
 // ---- pure rules ---------------------------------------------------------------------------
-
-#[test]
-fn a_controller_adopts_only_its_own_stash() {
-    let mut stashes = Stashes::default();
-    stashes.put(stash_of("kbd", "Rainbow"));
-    let other = stash_of("mouse", "Breathing");
-    stashes.put(other.clone());
-    // Another controller (a different first keyboard after a restart) adopts nothing.
-    let stranger = (
-        ("127.0.0.1".to_owned(), 6742),
-        ident("Other Keyboard", "HID: /dev/hidraw7"),
-    );
-    assert_eq!(
-        adopt(&mut stashes, &stranger, saved("Static")),
-        (saved("Static"), None)
-    );
-    // The same controller adopts its own, with the frames the device still shows.
-    let (got, inherited) = adopt(&mut stashes, &stash_of("kbd", "x").key(), saved("Direct"));
-    assert_eq!(got, saved("Rainbow"));
-    assert_eq!(inherited, Some(trace()));
-    assert_eq!(
-        stashes.keys(),
-        [other.key()],
-        "the other controller's stash stays pending"
-    );
-}
-
-#[test]
-fn an_older_stash_of_a_controller_is_never_overwritten() {
-    let mut stashes = Stashes::default();
-    stashes.put(stash_of("kbd", "Rainbow"));
-    stashes.put(stash_of("kbd", "Direct")); // the app's own state, read after a failed restore
-    let key = stash_of("kbd", "x").key();
-    assert_eq!(
-        stashes.get(&key).map(|s| s.saved.mode.as_str()),
-        Some("Rainbow")
-    );
-}
-
-#[test]
-fn a_replugged_controller_is_found_by_name_and_serial() {
-    let a = DeviceIdent {
-        serial: "SN1".to_owned(),
-        ..ident("Keyboard", "HID: /dev/hidraw1")
-    };
-    let moved = DeviceIdent {
-        location: "HID: /dev/hidraw4".to_owned(),
-        ..a.clone()
-    };
-    let other = ident("Mouse", "HID: /dev/hidraw2");
-    assert_eq!(pick(&[other.clone(), a.clone()], &a), Some(1), "exact");
-    assert_eq!(
-        pick(&[other.clone(), moved.clone()], &a),
-        Some(1),
-        "re-plugged"
-    );
-    let twin = DeviceIdent {
-        location: "HID: /dev/hidraw9".to_owned(),
-        ..moved.clone()
-    };
-    assert_eq!(pick(&[moved, twin], &a), None, "two candidates: ambiguous");
-    assert_eq!(pick(&[other], &a), None, "gone");
-}
 
 #[test]
 fn per_led_effects_are_not_used() {
@@ -366,15 +306,15 @@ fn lock(world: &Mutex<World>) -> std::sync::MutexGuard<'_, World> {
 
 /// A server with one or more fake keyboards.
 struct Fake(Vec<Arc<Mutex<World>>>);
-struct FakeLink(Arc<Mutex<World>>);
+struct FakeLink(Arc<Mutex<World>>, Known);
 
 impl Link for FakeLink {
     fn name(&self) -> String {
         lock(&self.0).ident.name.clone()
     }
 
-    fn ident(&self) -> DeviceIdent {
-        lock(&self.0).ident.clone()
+    fn known(&self) -> &Known {
+        &self.1
     }
 
     fn led_names(&self) -> Vec<String> {
@@ -448,21 +388,16 @@ impl Link for FakeLink {
 impl Connector for Fake {
     type Link = FakeLink;
 
-    async fn connect(
-        &self,
-        _target: &Target,
-        exact: Option<&DeviceIdent>,
-    ) -> Result<(FakeLink, Names)> {
+    async fn connect(&self, _target: &Target, exact: Option<&Known>) -> Result<(FakeLink, Names)> {
         // The exact controller if asked for, else the first keyboard (lowest rank).
+        let idents: Vec<DeviceIdent> = self.0.iter().map(|w| lock(w).ident.clone()).collect();
         let picked = match exact {
-            Some(id) => {
-                let idents: Vec<DeviceIdent> =
-                    self.0.iter().map(|w| lock(w).ident.clone()).collect();
-                pick(&idents, id).and_then(|i| self.0.get(i))
-            }
-            None => self.0.iter().min_by_key(|w| lock(w).rank),
+            Some(want) => want.find(&idents),
+            None => (0..self.0.len()).min_by_key(|i| lock(&self.0[*i]).rank),
         };
-        let world = Arc::clone(picked.ok_or_else(|| anyhow!("no such device"))?);
+        let index = picked.ok_or_else(|| anyhow!("no such device"))?;
+        let world = Arc::clone(&self.0[index]);
+        let known = Known::at(&idents, index).ok_or_else(|| anyhow!("no such device"))?;
         let (delay, hangs, fail, refuse) = {
             let mut w = lock(&world);
             w.connects.push(tokio::time::Instant::now());
@@ -480,7 +415,7 @@ impl Connector for Fake {
         if fail {
             bail!("handshake failed");
         }
-        Ok((FakeLink(world), Vec::new()))
+        Ok((FakeLink(world, known), Vec::new()))
     }
 }
 
@@ -777,10 +712,15 @@ async fn commands_behind_an_in_flight_connect_run_after_it() {
     );
 }
 
+#[path = "lighting_tests_stash.rs"]
+mod stashes;
+
 #[path = "lighting_tests_audit.rs"]
 mod audit;
 #[path = "lighting_tests_audit10.rs"]
 mod audit10;
+#[path = "lighting_tests_audit11.rs"]
+mod audit11;
 #[path = "lighting_tests_audit8.rs"]
 mod audit8;
 #[path = "lighting_tests_audit9.rs"]
