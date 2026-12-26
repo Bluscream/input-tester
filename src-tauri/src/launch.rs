@@ -1,4 +1,4 @@
-//! Command-line actions on the app (`--test`, `--device`, `--stop`). A child module of
+//! Starting a test, and the command-line actions on the app (`--test`, `--device`, `--stop`). A child module of
 //! `state`, so it reads the app's private state directly.
 //!
 //! Right after launch `OpenRGB` is still connecting, and a test is refused then (the arriving
@@ -8,12 +8,12 @@
 
 use std::{
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::lighting::DeviceStatus;
 
-use super::{App, Phase};
+use super::{App, Phase, Run};
 
 /// How long `--test` waits for `OpenRGB` before trying to start regardless.
 const READY_WAIT: Duration = Duration::from_secs(15);
@@ -37,7 +37,87 @@ fn ready(lighting_enabled: bool, device: &DeviceStatus, leds_known: bool) -> boo
     }
 }
 
+/// Whether the test started as `id` is still the running one.
+fn still_runs(phase: Phase, current: u64, id: u64) -> bool {
+    phase == Phase::Testing && current == id
+}
+
 impl App {
+    /// Starts the guided test (not while one runs, `OpenRGB` connects or the app is quitting).
+    pub fn start_test(self: &Arc<Self>) {
+        self.start_test_for(None);
+    }
+
+    /// Starts the test; for a waiting `--test`, only while its `request` is the latest. Checked
+    /// under the lock: a stop raises the count first and then ends any test under the lock.
+    fn start_test_for(self: &Arc<Self>, request: Option<u64>) {
+        let (s, id) = {
+            let mut inner = self.lock();
+            if request.is_some_and(|r| r != self.test_requests.load(Ordering::SeqCst)) {
+                return;
+            }
+            // Not while quitting either: nothing would end the test and its input block.
+            if inner.phase == Phase::Testing || self.quitting.load(Ordering::SeqCst) {
+                return;
+            }
+            if matches!(inner.device, DeviceStatus::Connecting) {
+                // Begin would be skipped and the arriving device map would wipe progress.
+                tracing::info!("start ignored: OpenRGB is still connecting");
+                return;
+            }
+            inner.phase = Phase::Testing;
+            inner.game = None; // a test needs the keyboard back
+            inner.test_id += 1;
+            // A run goes through every listed device in order, starting with the first.
+            let run = Run::new(inner.devices.run_queue());
+            if let Some(first) = run.current().cloned() {
+                inner.devices.select(&first.0);
+            }
+            inner.run = Some(run);
+            inner.session.reset();
+            inner.web_combo.reset();
+            inner.devices.reset_selected();
+            (inner.settings.clone(), inner.test_id)
+        };
+        // Window first, without the app lock (these are Win32 calls), and before arming:
+        // Windows' focus workaround injects an Alt press that an armed hook would count.
+        self.set_window_mode(&s, true);
+        {
+            let inner = self.lock();
+            // Ended during the window calls (`--stop`, quit, an exit combo, the last device
+            // done)? That released the input already: arming now would block it with no test
+            // to end. Every way to end a test changes the test id.
+            if !still_runs(inner.phase, inner.test_id, id) {
+                let another = inner.phase == Phase::Testing;
+                drop(inner);
+                tracing::info!("the test was ended while it started");
+                if !another {
+                    // The end may have reset the window before it was set up.
+                    self.set_window_mode(&s, false);
+                }
+                return;
+            }
+            let failsafe = Duration::from_secs(u64::from(s.input.failsafe_seconds));
+            if let Some(hook) = &inner.hook {
+                hook.arm(Self::blocking_for(&inner), failsafe);
+            }
+            self.push_lighting(&inner, Instant::now());
+            // The backend enforces the failsafe on input events; this timer also ends the test
+            // (window, lighting) when no input arrives at all.
+            let weak = Arc::downgrade(self);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(failsafe).await;
+                if let Some(app) = weak.upgrade()
+                    && app.lock().test_id == id
+                {
+                    tracing::warn!("failsafe timer fired; releasing input");
+                    app.release_all();
+                }
+            });
+        }
+        self.emit();
+    }
+
     /// Starts the guided test as soon as it would keep its progress (`--test`). Does nothing
     /// if a test is already running, once the app is quitting, or when a stop (`--stop`, an
     /// exit combo) or another `--test` came in while it waited.
@@ -137,13 +217,23 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeviceStatus, ready};
+    use super::{DeviceStatus, Phase, ready, still_runs};
 
     fn connected(leds: usize) -> DeviceStatus {
         DeviceStatus::Connected {
             name: "kb".to_owned(),
             leds,
         }
+    }
+
+    #[test]
+    fn a_test_ended_while_it_starts_does_not_block_the_input() {
+        assert!(still_runs(Phase::Testing, 4, 4));
+        assert!(!still_runs(Phase::Setup, 5, 4), "ended");
+        assert!(
+            !still_runs(Phase::Testing, 6, 4),
+            "ended, and another one started"
+        );
     }
 
     #[test]

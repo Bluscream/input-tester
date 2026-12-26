@@ -109,7 +109,10 @@ impl From<FieldArg> for Field {
 /// rest; here that is refused, since a mistyped level (`wran`) would silently hide the log.
 fn log_filter(value: &str) -> Result<String, String> {
     use tracing_subscriber::filter::LevelFilter;
-    let level = |word: &str| !word.is_empty() && word.parse::<LevelFilter>().is_ok();
+    // Names only: `LevelFilter` also takes the digits 0 to 5.
+    let level = |word: &str| {
+        word.starts_with(|c: char| c.is_ascii_alphabetic()) && word.parse::<LevelFilter>().is_ok()
+    };
     for part in value.split(',') {
         let ok = match part.rsplit_once('=') {
             Some((target, l)) => !target.trim().is_empty() && level(l),
@@ -141,10 +144,9 @@ fn folder() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
 
 /// A device id; a blank one (an unset shell variable) names none.
 fn device_id(value: &str) -> Result<String, String> {
-    if value.trim().is_empty() {
-        Err("the id is empty".to_owned())
-    } else {
-        Ok(value.to_owned())
+    match value.trim() {
+        "" => Err("the id is empty".to_owned()),
+        id => Ok(id.to_owned()),
     }
 }
 

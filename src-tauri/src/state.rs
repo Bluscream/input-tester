@@ -600,67 +600,6 @@ impl App {
         }
     }
 
-    pub fn start_test(self: &Arc<Self>) {
-        self.start_test_for(None);
-    }
-
-    /// Starts the test; for a waiting `--test`, only while its `request` is the latest. Checked
-    /// under the lock: a stop raises the count first and then ends any test under the lock.
-    fn start_test_for(self: &Arc<Self>, request: Option<u64>) {
-        let s = {
-            let mut inner = self.lock();
-            if request.is_some_and(|r| r != self.test_requests.load(Ordering::SeqCst)) {
-                return;
-            }
-            // Not while quitting either: nothing would end the test and its input block.
-            if inner.phase == Phase::Testing || self.quitting.load(Ordering::SeqCst) {
-                return;
-            }
-            if matches!(inner.device, DeviceStatus::Connecting) {
-                // Begin would be skipped and the arriving device map would wipe progress.
-                tracing::info!("start ignored: OpenRGB is still connecting");
-                return;
-            }
-            inner.phase = Phase::Testing;
-            inner.game = None; // a test needs the keyboard back
-            inner.test_id += 1;
-            // A run goes through every listed device in order, starting with the first.
-            let run = Run::new(inner.devices.run_queue());
-            if let Some(first) = run.current().cloned() {
-                inner.devices.select(&first.0);
-            }
-            inner.run = Some(run);
-            inner.session.reset();
-            inner.web_combo.reset();
-            inner.devices.reset_selected();
-            inner.settings.clone()
-        };
-        // Window first, without the app lock (these are Win32 calls), and before arming:
-        // Windows' focus workaround injects an Alt press that an armed hook would count.
-        self.set_window_mode(&s, true);
-        {
-            let inner = self.lock();
-            let failsafe = Duration::from_secs(u64::from(s.input.failsafe_seconds));
-            if let Some(hook) = &inner.hook {
-                hook.arm(Self::blocking_for(&inner), failsafe);
-            }
-            self.push_lighting(&inner, Instant::now());
-            // The backend enforces the failsafe on input events; this timer also ends the test
-            // (window, lighting) when no input arrives at all.
-            let (weak, id) = (Arc::downgrade(self), inner.test_id);
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(failsafe).await;
-                if let Some(app) = weak.upgrade()
-                    && app.lock().test_id == id
-                {
-                    tracing::warn!("failsafe timer fired; releasing input");
-                    app.release_all();
-                }
-            });
-        }
-        self.emit();
-    }
-
     /// The user's keyboard lock (header toggle): other apps get no keys while it is on; the
     /// app's own window still does, and the hook sees every key. Never in a test (the test
     /// arms its own blocking and gives the lock back afterwards).

@@ -241,6 +241,12 @@ fn a_folder_name_need_not_be_unicode() {
     assert_eq!(l.startup.config_dir, Some(PathBuf::from(dir)));
 }
 
+#[test]
+fn a_device_id_is_trimmed() {
+    let id = launch(&["--device", " usb:320f:505b "]).and_then(|l| l.device);
+    assert_eq!(id.as_deref(), Some("usb:320f:505b"));
+}
+
 /// C1 of the round-12 audit.
 #[test]
 fn a_mistyped_log_level_fails() {
@@ -261,6 +267,8 @@ fn a_mistyped_log_level_fails() {
         "=info",
         "input_tester=",
         "input_tester=wran",
+        "3",
+        "input_tester=3",
         "x[",
         "input_tester",
     ] {
