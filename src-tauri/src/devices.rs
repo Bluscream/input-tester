@@ -186,6 +186,20 @@ impl Devices {
         known
     }
 
+    /// Selects the first visible device that `entry` names the way a hidden-list entry does
+    /// (`--device`): `usb:320f:505b` without the place Linux ids end in works too.
+    pub fn select_entry(&mut self, entry: &str) -> bool {
+        let found = self
+            .visible()
+            .map(|d| d.info.id.clone())
+            .find(|id| hidden_matches(entry, &id.0));
+        let known = found.is_some();
+        if known {
+            self.picked = found;
+        }
+        known
+    }
+
     /// The device being shown and tested: the user's pick while it is visible, else the
     /// `OpenRGB`-lit keyboard, else any keyboard, else the first device.
     pub fn selected(&self) -> &DeviceState {
@@ -395,6 +409,27 @@ mod tests {
             "another port"
         );
         assert!(!hidden_matches("usb:04d9:17", linux), "no prefix matching");
+    }
+
+    #[test]
+    fn a_device_is_selected_by_its_usb_ids_alone() {
+        // `--device usb:320f:505b` on Linux, where listed ids end in the port.
+        let mut d = Devices::new(&["usb:1111:2222".to_owned()]);
+        for id in [
+            "usb:04d9:1702@usb-7",
+            "usb:320f:505b@usb-2",
+            "usb:1111:2222@usb-3",
+        ] {
+            d.apply(mouse_dev(id));
+        }
+        assert!(d.select_entry("usb:320f:505b"));
+        assert_eq!(d.selected().info.id.0, "usb:320f:505b@usb-2");
+        assert!(d.select_entry("usb:04d9:1702@usb-7"), "the full id");
+        assert_eq!(d.selected().info.id.0, "usb:04d9:1702@usb-7");
+        for unknown in ["usb:320f:505b@usb-9", "usb:320f", "usb:1111:2222"] {
+            assert!(!d.select_entry(unknown), "{unknown}");
+        }
+        assert_eq!(d.selected().info.id.0, "usb:04d9:1702@usb-7", "kept");
     }
 
     fn mouse_dev(id: &str) -> DeviceEvent {

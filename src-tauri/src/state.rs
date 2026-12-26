@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -96,6 +96,8 @@ pub struct App {
     animating: AtomicBool,
     /// Quitting has started (a second request exits at once).
     quitting: AtomicBool,
+    /// Counts `--test` requests and stops, so a stop also ends the wait of a pending `--test`.
+    test_requests: AtomicU64,
     /// A batched snapshot emit is scheduled (device input can arrive at 1000 Hz).
     emit_pending: AtomicBool,
     /// `--no-openrgb`: no lighting this run, whatever the settings say (they are not changed).
@@ -182,6 +184,7 @@ impl App {
                 me: me.clone(),
                 animating: AtomicBool::new(false),
                 quitting: AtomicBool::new(false),
+                test_requests: AtomicU64::new(0),
                 emit_pending: AtomicBool::new(false),
                 no_openrgb,
             }
@@ -600,7 +603,8 @@ impl App {
     pub fn start_test(self: &Arc<Self>) {
         let s = {
             let mut inner = self.lock();
-            if inner.phase == Phase::Testing {
+            // Not while quitting either: nothing would end the test and its input block.
+            if inner.phase == Phase::Testing || self.quitting.load(Ordering::SeqCst) {
                 return;
             }
             if matches!(inner.device, DeviceStatus::Connecting) {
@@ -686,6 +690,7 @@ impl App {
     }
 
     pub fn stop_test(&self) {
+        self.test_requests.fetch_add(1, Ordering::SeqCst);
         self.end_test();
         self.emit();
     }

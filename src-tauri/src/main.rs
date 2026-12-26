@@ -68,6 +68,21 @@ fn load_settings(path: &Path) -> Settings {
     }
 }
 
+/// The `--config-dir` folder as an absolute path. A relative one is meant from where the user
+/// started the app: an `AppImage` changes into its own (read-only, temporary) mount before the
+/// app runs and leaves that folder in `OWD`.
+fn config_dir(
+    dir: &Path,
+    in_appimage: bool,
+    original_dir: Option<OsString>,
+) -> std::io::Result<PathBuf> {
+    let started_in = original_dir
+        .filter(|_| in_appimage)
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute());
+    std::path::absolute(started_in.map_or_else(|| dir.to_owned(), |d| d.join(dir)))
+}
+
 /// Where the log goes on Linux: `$XDG_STATE_HOME/input-tester`, else `~/.local/state/…`.
 /// A relative `XDG_STATE_HOME` is ignored, as the XDG spec says.
 fn xdg_log_dir(state_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
@@ -182,7 +197,7 @@ impl Write for LateFile {
 }
 
 fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // `--help`, `--version` and refused arguments return here, before the single-instance
     // check, so they never reach an Input Tester that is already open.
     let launch = match cli::parse(&args) {
@@ -252,7 +267,11 @@ fn main() -> anyhow::Result<()> {
             log_file.open();
             let startup = &launch.startup;
             let dir = match &startup.config_dir {
-                Some(dir) => std::path::absolute(dir)?,
+                Some(dir) => config_dir(
+                    dir,
+                    std::env::var_os("APPIMAGE").is_some(),
+                    std::env::var_os("OWD"),
+                )?,
                 None => app.path().app_config_dir()?,
             };
             let path = dir.join("settings.json");
@@ -319,6 +338,13 @@ mod tests {
         OsString::from(s)
     }
 
+    /// `path` (starting with `/`) as an absolute path of the platform the test runs on: on
+    /// Windows a path without a drive is not absolute.
+    fn abs(path: &str) -> String {
+        let drive = if cfg!(windows) { "C:" } else { "" };
+        format!("{drive}{path}")
+    }
+
     #[cfg(unix)]
     #[test]
     fn only_a_later_second_signal_forces_exit() {
@@ -342,19 +368,38 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_config_dir_counts_from_where_the_app_was_started() {
+        let owd = || Some(os(&abs("/home/u/games")));
+        let dir = |d: &str, appimage| config_dir(Path::new(d), appimage, owd()).ok();
+        assert_eq!(
+            dir("cfg", true),
+            Some(PathBuf::from(abs("/home/u/games/cfg")))
+        );
+        assert_eq!(
+            dir(&abs("/etc/x"), true),
+            Some(PathBuf::from(abs("/etc/x")))
+        );
+        // Not an AppImage (or an odd `OWD`): the current folder.
+        let here = std::path::absolute("cfg").ok();
+        assert_eq!(dir("cfg", false), here);
+        assert_eq!(config_dir(Path::new("cfg"), true, None).ok(), here);
+        assert_eq!(config_dir(Path::new("cfg"), true, Some(os("x"))).ok(), here);
+    }
+
+    #[test]
     fn xdg_state_home_wins() {
         assert_eq!(
-            xdg_log_dir(Some(os("/x/state")), Some(os("/home/u"))),
-            Some(PathBuf::from("/x/state/input-tester"))
+            xdg_log_dir(Some(os(&abs("/x/state"))), Some(os(&abs("/home/u")))),
+            Some(PathBuf::from(abs("/x/state/input-tester")))
         );
     }
 
     #[test]
     fn falls_back_to_home_local_state() {
-        let expected = Some(PathBuf::from("/home/u/.local/state/input-tester"));
-        assert_eq!(xdg_log_dir(None, Some(os("/home/u"))), expected);
+        let expected = Some(PathBuf::from(abs("/home/u/.local/state/input-tester")));
+        assert_eq!(xdg_log_dir(None, Some(os(&abs("/home/u")))), expected);
         assert_eq!(
-            xdg_log_dir(Some(os("relative/state")), Some(os("/home/u"))),
+            xdg_log_dir(Some(os("relative/state")), Some(os(&abs("/home/u")))),
             expected,
             "a relative XDG_STATE_HOME is ignored"
         );

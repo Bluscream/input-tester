@@ -39,14 +39,19 @@ fn ready(lighting_enabled: bool, device: &DeviceStatus, leds_known: bool) -> boo
 
 impl App {
     /// Starts the guided test as soon as it would keep its progress (`--test`). Does nothing
-    /// if a test is already running, or once the app is quitting.
+    /// if a test is already running, once the app is quitting, or when a stop (`--stop`, an
+    /// exit combo) or another `--test` came in while it waited.
     pub fn start_test_when_ready(self: &Arc<Self>) {
+        let request = self.test_requests.fetch_add(1, Ordering::SeqCst) + 1;
         let weak = Arc::downgrade(self);
         tauri::async_runtime::spawn(async move {
             let deadline = tokio::time::Instant::now() + READY_WAIT;
             loop {
                 let Some(app) = weak.upgrade() else { return };
-                if app.quitting.load(Ordering::SeqCst) {
+                if app.quitting.load(Ordering::SeqCst)
+                    || app.test_requests.load(Ordering::SeqCst) != request
+                {
+                    tracing::info!("--test: called off before the test started");
                     return;
                 }
                 let (testing, ready) = {
@@ -98,7 +103,7 @@ impl App {
                 let Some(app) = weak.upgrade() else { return };
                 let selected = {
                     let mut inner = app.lock();
-                    inner.phase == Phase::Setup && inner.devices.select(&id)
+                    inner.phase == Phase::Setup && inner.devices.select_entry(&id)
                 };
                 if selected {
                     tracing::info!(id, "--device: selected");
@@ -115,7 +120,13 @@ impl App {
         });
     }
 
-    /// Ends the test or the game, whichever is running (`--stop`).
+    /// Whether the app is quitting (its window is hidden while the lighting is restored).
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::SeqCst)
+    }
+
+    /// Ends the test or the game, whichever is running, and calls off a `--test` that still
+    /// waits for `OpenRGB` (`--stop`).
     pub fn stop_all(&self) {
         self.stop_test();
         self.stop_game();

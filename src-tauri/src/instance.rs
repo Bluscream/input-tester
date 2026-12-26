@@ -2,11 +2,15 @@
 //! (`tauri-plugin-single-instance`: a named mutex on Windows, D-Bus on Linux).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tauri::{AppHandle, Manager, Wry, plugin::TauriPlugin};
 
 use crate::cli::{self, Launch, Mode};
 use crate::state::App;
+
+/// How long a second start waits for a first one that is only just starting.
+const STARTING_WAIT: Duration = Duration::from_secs(10);
 
 /// The plugin; register it before any other so a second start exits before doing anything.
 pub fn plugin() -> TauriPlugin<Wry> {
@@ -52,13 +56,36 @@ fn on_second_start(app: &AppHandle, argv: &[String]) {
     if launch.startup != cli::Startup::default() {
         tracing::info!("started again: startup options only apply when the window opens");
     }
+    if let Some(state) = app.try_state::<Arc<App>>() {
+        hand_over(app, &state, &launch);
+        return;
+    }
+    // This window is only just starting (it is reachable before its state exists).
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let deadline = tokio::time::Instant::now() + STARTING_WAIT;
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(state) = app.try_state::<Arc<App>>() {
+                hand_over(&app, &state, &launch);
+                return;
+            }
+        }
+        tracing::warn!("started again, but this window never finished starting");
+    });
+}
+
+fn hand_over(app: &AppHandle, state: &Arc<App>, launch: &Launch) {
+    // The window is hidden and about to go: showing it again would only make it flash.
+    if state.is_quitting() {
+        tracing::info!("started again while quitting: ignored");
+        return;
+    }
     // To the front first: a test then takes the window over from there.
     if launch.takes_focus() {
         bring_to_front(app);
     }
-    if let Some(state) = app.try_state::<Arc<App>>() {
-        apply(&state, &launch);
-    }
+    apply(state, launch);
 }
 
 fn bring_to_front(app: &AppHandle) {

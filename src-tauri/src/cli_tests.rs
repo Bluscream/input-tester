@@ -223,6 +223,25 @@ fn options_with_values_need_one() {
 }
 
 #[test]
+fn empty_values_fail() {
+    // `--config-dir "$UNSET"` must not end in a panic while the window opens.
+    for list in [["--config-dir", ""], ["--device", ""]] {
+        assert!(fails(&list), "{list:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_name_need_not_be_unicode() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = OsString::from_vec(b"/tmp/caf\xe9".to_vec());
+    let Cli::Run(l) = parse(&[OsString::from("--config-dir"), dir.clone()]) else {
+        panic!("a valid command line");
+    };
+    assert_eq!(l.startup.config_dir, Some(PathBuf::from(dir)));
+}
+
+#[test]
 fn a_bad_log_filter_fails() {
     assert!(fails(&["--log-level", "input_tester=loud"]));
     assert_eq!(

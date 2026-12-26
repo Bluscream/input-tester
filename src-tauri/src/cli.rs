@@ -1,5 +1,6 @@
 //! The command line: what a start asks for, and what a second start hands to the running one.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use input_tester_core::minesweeper::Field;
@@ -110,6 +111,18 @@ fn log_filter(value: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+/// A folder; an empty value (an unset shell variable) names none.
+fn folder() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
+    use clap::builder::TypedValueParser;
+    clap::builder::PathBufValueParser::new().try_map(|dir| {
+        if dir.as_os_str().is_empty() {
+            Err("the folder is empty")
+        } else {
+            Ok(dir)
+        }
+    })
+}
+
 /// Without arguments, starts Input Tester (a window; reads every input device).
 #[derive(Debug, clap::Parser)]
 #[command(
@@ -183,6 +196,7 @@ struct Args {
     #[arg(
         long,
         value_name = "ID",
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
         help = "Select this device once it is listed (an id as in the hidden list, e.g. \
                 usb:320f:505b)"
     )]
@@ -190,6 +204,7 @@ struct Args {
     #[arg(
         long,
         value_name = "DIR",
+        value_parser = folder(),
         help_heading = "Startup",
         help = "Keep settings in this folder instead of the per-user one"
     )]
@@ -252,10 +267,10 @@ impl Args {
 
 /// Parses the arguments after the program name (option names exactly as written, as clap
 /// matches them; `--field` values in any case).
-pub fn parse(args: &[String]) -> Cli {
+pub fn parse<S: Clone + Into<OsString>>(args: &[S]) -> Cli {
     use clap::{Parser, error::ErrorKind};
     match Args::try_parse_from(
-        std::iter::once("input-tester").chain(args.iter().map(String::as_str)),
+        std::iter::once("input-tester".into()).chain(args.iter().cloned().map(Into::into)),
     ) {
         Ok(a) => Cli::Run(a.launch()),
         // `render` gives plain text (no colour codes): it may end up in a message box.

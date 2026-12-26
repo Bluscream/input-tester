@@ -91,7 +91,7 @@ Command line:
 | `--seed N` | Mine layout of the first game, so the same number gives the same board; implies `--keysweeper` |
 | `--paused` | Starts the game paused (keys go to other apps until Resume); needs `--field` |
 | `--test` | Starts the guided test of every device, once OpenRGB has connected (at most 15 s wait); not with the KeySweeper options |
-| `--stop` | Ends the open window's test or game |
+| `--stop` | Ends the open window's test or game (also a `--test` still waiting for OpenRGB) |
 | `--quit` | Quits the open window the normal way (lighting restored) |
 | `--device ID` | Selects that device once it is listed (an id as in the hidden list, e.g. `usb:320f:505b`) |
 | `--config-dir DIR` | Keeps settings in `DIR` instead of the per-user folder |
@@ -103,7 +103,8 @@ Command line:
 `--stop` and `--quit` only talk to an open window: with none open they exit with status 1
 and open nothing. `--config-dir`, `--no-openrgb`, `--minimized` and `--log-level` apply to
 the start that opens the window; handed to an open one they are ignored (one instance per
-user, whatever the settings folder).
+user, whatever the settings folder). `--quit` returns at once; the open window needs up to
+5 s more to restore the lighting, and a start handed to it in that time is ignored.
 
 Any other argument is refused without opening the window (exit status 2; on Windows in a
 message box unless the output is redirected). Option names are case-sensitive.
