@@ -1822,7 +1822,7 @@ dependencies = [
 
 [[package]]
 name = "input-tester"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "clap",
@@ -1845,7 +1845,7 @@ dependencies = [
 
 [[package]]
 name = "input-tester-capture"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "evdev",
  "futures-util",
@@ -1860,7 +1860,7 @@ dependencies = [
 
 [[package]]
 name = "input-tester-core"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "serde",
  "serde_json",
