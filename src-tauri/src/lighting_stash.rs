@@ -21,12 +21,24 @@
 //!    device ([`related`]). On the same server, different entries are different devices.
 //! 3. Whoever writes to a device first marks the older related entries as disturbed
 //!    ([`Stashes::disturb`]), and those are written again. So the oldest is always written last.
+//!    Except when the device still shows exactly what the newer entry's own session left: a
+//!    restored older one was put back after that session, so it is on another device.
 //! 4. For that, a restored entry stays listed ([`Phase::Settled`]) while a newer related one is
 //!    still to be restored. This includes the lighting a live session just put back.
 //! 5. No entry is dropped because of what a device shows on a fresh connection, except that
-//!    entry's own lighting. On two real machines all this only repeats a restore.
+//!    entry's own lighting. A restored entry stands for what its device shows now: a session
+//!    that takes the device over reads it anew and keeps only the age.
 //! 6. Reading and writing one device is never done by two restores at once (`Shared::turn` in
 //!    `restore`), so no colours are written in an effect mode the other one just set.
+//!
+//! **Known limit.** Writing a restored entry again (rule 3) puts back what was saved, not what
+//! the user has picked since. One device, a failed session under each of two names, the second
+//! name dead: the original is put back over the first, the user picks another mode, and then the
+//! second name answers again. The device ends on the old original, not on the later choice. (Two
+//! machines can hit this only if the second one no longer shows the app's frame.) Reading the
+//! first name's device again before each such write would tell, but needs one more connection,
+//! to a server that may hang, inside the quit's budget and before every take-over; and after a
+//! write that landed late it would read the app's frame. An original is worth more than that.
 
 use std::collections::{HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -212,6 +224,11 @@ impl Trace {
         self.frames.iter()
     }
 
+    /// Whether the app wrote exactly this frame.
+    fn has_frame(&self, colors: &[Color]) -> bool {
+        self.seen.contains(&frame_hash(colors))
+    }
+
     pub fn shows_a_frame(&self, colors: &[Color]) -> bool {
         self.frames.iter().any(|f| close(f, colors))
     }
@@ -356,6 +373,10 @@ impl Stashes {
         if let Some((old, s)) = self.list.iter_mut().find(|(_, s)| same(s))
             && *old <= id
         {
+            // Already back on the device: what was read since is the user's current lighting.
+            if s.phase == Phase::Settled {
+                *s = stash;
+            }
             s.phase = Phase::Due;
             return *old;
         }
@@ -409,11 +430,30 @@ impl Stashes {
         })
     }
 
-    /// The device of the lighting taken as `id` is about to be written to: older related
-    /// entries that were restored have to be written again after it.
-    pub fn disturb(&mut self, id: StashId, server: &Server, device: &DeviceIdent) {
+    /// The device of the lighting taken as `id`, showing `now`, is about to be written to: older
+    /// related entries that were restored have to be written again after it (rule 3).
+    pub fn disturb(
+        &mut self,
+        id: StashId,
+        server: &Server,
+        device: &DeviceIdent,
+        now: &DeviceState,
+    ) {
+        // A blank buffer is no evidence: a restarted server shows one too.
+        let own = self.list.iter().find(|(_, s)| s.is_for(server, device));
+        let as_left = own.is_some_and(|(_, s)| {
+            now.active == s.trace.live_mode && !blank(&now.colors) && s.trace.has_frame(&now.colors)
+        });
         for (i, s) in &mut self.list {
-            if *i < id && s.phase == Phase::Settled && related(s.at(), (server, device)) {
+            // The frame may also be the older one's original, put back.
+            let elsewhere = as_left
+                && !(now.active == s.saved.mode
+                    && close(&fit(&s.saved.colors, &now.colors), &now.colors));
+            if *i < id
+                && s.phase == Phase::Settled
+                && !elsewhere
+                && related(s.at(), (server, device))
+            {
                 s.phase = Phase::Disturbed;
             }
         }
@@ -426,12 +466,16 @@ impl Stashes {
         }
     }
 
-    /// The lighting of `id` is back on its device. Forgets every restored entry that no restore
-    /// still to come can be written over.
+    /// The lighting of `id` is back on its device.
     pub fn settle(&mut self, id: StashId) {
         if let Some((_, s)) = self.list.iter_mut().find(|(i, _)| *i == id) {
             s.phase = Phase::Settled;
         }
+        self.forget_done();
+    }
+
+    /// Forgets every restored entry that no restore still to come can be written over (rule 4).
+    pub fn forget_done(&mut self) {
         let done: Vec<StashId> = self
             .list
             .iter()

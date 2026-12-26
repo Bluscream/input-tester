@@ -157,6 +157,11 @@ Set `RUST_LOG=debug` for more detail.
 > app checks which device answers before every colour frame; only a device rescan in the moment
 > between that answer and the frame can still send one frame to another device.
 >
+> Known limitation with one OpenRGB server used under two host names: if lighting failed under both
+> and one name stops answering, your lighting is restored through the other. Should the dead name
+> answer again later, that lighting is restored once more, over a mode you picked since. The app
+> cannot tell this from two machines with the same keyboard.
+>
 > Known limitation on Windows: when the session ends (log off, shut down) with the app still
 > open, the keyboard keeps the app's colours; Windows does not give a GUI app a shutdown
 > signal the app handles yet. Close the app first, or reapply the lighting in OpenRGB.

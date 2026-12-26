@@ -728,6 +728,8 @@ mod audit10;
 mod audit11;
 #[path = "lighting_tests_audit12.rs"]
 mod audit12;
+#[path = "lighting_tests_audit14.rs"]
+mod audit14;
 #[path = "lighting_tests_audit8.rs"]
 mod audit8;
 #[path = "lighting_tests_audit9.rs"]
